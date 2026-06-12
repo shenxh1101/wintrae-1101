@@ -16,7 +16,9 @@ class Database:
         db_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'cafe.db')
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
         self._create_tables()
+        self._upgrade_database()
         self._insert_default_data()
     
     def _create_tables(self):
@@ -38,6 +40,37 @@ class Database:
                 remark TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            
+            CREATE TABLE IF NOT EXISTS stock_transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transaction_date TEXT NOT NULL,
+                ingredient_id INTEGER NOT NULL,
+                change_type TEXT NOT NULL,
+                change_quantity REAL NOT NULL DEFAULT 0,
+                balance_after REAL NOT NULL DEFAULT 0,
+                reference_type TEXT,
+                reference_id INTEGER,
+                unit_price REAL,
+                operator TEXT,
+                remark TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (ingredient_id) REFERENCES ingredients(id)
+            );
+            
+            CREATE TABLE IF NOT EXISTS purchase_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                purchase_date TEXT NOT NULL,
+                ingredient_id INTEGER NOT NULL,
+                quantity REAL NOT NULL DEFAULT 0,
+                unit_price REAL NOT NULL DEFAULT 0,
+                total_cost REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                supplier TEXT,
+                remark TEXT,
+                confirmed_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (ingredient_id) REFERENCES ingredients(id)
             );
             
             CREATE TABLE IF NOT EXISTS cup_sizes (
@@ -131,6 +164,75 @@ class Database:
                 value TEXT
             );
         ''')
+        
+        self.conn.commit()
+    
+    def _upgrade_database(self):
+        cursor = self.conn.cursor()
+        
+        def column_exists(table, column):
+            cursor.execute(f"PRAGMA table_info({table})")
+            columns = [row['name'] for row in cursor.fetchall()]
+            return column in columns
+        
+        if not column_exists('ingredients', 'spec_amount'):
+            cursor.execute("ALTER TABLE ingredients ADD COLUMN spec_amount REAL NOT NULL DEFAULT 0")
+        if not column_exists('ingredients', 'spec_cost'):
+            cursor.execute("ALTER TABLE ingredients ADD COLUMN spec_cost REAL NOT NULL DEFAULT 0")
+        
+        cursor.executescript('''
+            CREATE TABLE IF NOT EXISTS stock_transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transaction_date TEXT NOT NULL,
+                ingredient_id INTEGER NOT NULL,
+                change_type TEXT NOT NULL,
+                change_quantity REAL NOT NULL DEFAULT 0,
+                balance_after REAL NOT NULL DEFAULT 0,
+                reference_type TEXT,
+                reference_id INTEGER,
+                unit_price REAL,
+                operator TEXT,
+                remark TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (ingredient_id) REFERENCES ingredients(id)
+            );
+            
+            CREATE TABLE IF NOT EXISTS purchase_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                purchase_date TEXT NOT NULL,
+                ingredient_id INTEGER NOT NULL,
+                quantity REAL NOT NULL DEFAULT 0,
+                unit_price REAL NOT NULL DEFAULT 0,
+                total_cost REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                supplier TEXT,
+                remark TEXT,
+                confirmed_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (ingredient_id) REFERENCES ingredients(id)
+            );
+        ''')
+        
+        cursor.execute("SELECT COUNT(*) FROM stock_transactions WHERE reference_type = 'initial'")
+        if cursor.fetchone()[0] == 0:
+            cursor.execute("SELECT id, name, stock_quantity, cost_price FROM ingredients WHERE stock_quantity > 0")
+            for row in cursor.fetchall():
+                cursor.execute('''
+                    INSERT INTO stock_transactions 
+                    (transaction_date, ingredient_id, change_type, change_quantity, 
+                     balance_after, reference_type, reference_id, unit_price, remark)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    date.today().isoformat(),
+                    row['id'],
+                    'initial',
+                    row['stock_quantity'],
+                    row['stock_quantity'],
+                    'initial',
+                    row['id'],
+                    row['cost_price'],
+                    f"初始库存 - {row['name']}"
+                ))
         
         self.conn.commit()
     
@@ -239,6 +341,12 @@ class Database:
     def get_ingredient(self, ingredient_id: int) -> Optional[Dict]:
         cursor = self.conn.cursor()
         cursor.execute("SELECT * FROM ingredients WHERE id = ?", (ingredient_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+    
+    def get_ingredient_by_name(self, name: str) -> Optional[Dict]:
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM ingredients WHERE name = ? LIMIT 1", (name,))
         row = cursor.fetchone()
         return dict(row) if row else None
     
@@ -524,3 +632,275 @@ class Database:
                 cursor.execute("UPDATE recipes SET base_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                              (new_price, rid))
         self.conn.commit()
+
+    def _record_stock_transaction(self, ingredient_id: int, change_type: str, change_quantity: float,
+                                  unit_price: float = None, reference_type: str = None,
+                                  reference_id: int = None, operator: str = None, remark: str = ''):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT stock_quantity FROM ingredients WHERE id = ?", (ingredient_id,))
+        row = cursor.fetchone()
+        balance_after = row['stock_quantity'] if row else 0
+
+        cursor.execute('''
+            INSERT INTO stock_transactions 
+            (transaction_date, ingredient_id, change_type, change_quantity, balance_after,
+             reference_type, reference_id, unit_price, operator, remark)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            date.today().isoformat(),
+            ingredient_id,
+            change_type,
+            change_quantity,
+            balance_after,
+            reference_type,
+            reference_id,
+            unit_price,
+            operator,
+            remark
+        ))
+        return cursor.lastrowid
+
+    def add_waste_record(self, record_date: str, ingredient_id: int, quantity: float,
+                         reason: str = '', remark: str = ''):
+        cursor = self.conn.cursor()
+        ingredient = self.get_ingredient(ingredient_id)
+        if not ingredient:
+            return None
+
+        cursor.execute('''
+            INSERT INTO waste_records (record_date, ingredient_id, quantity, reason, remark)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (record_date, ingredient_id, quantity, reason, remark))
+        waste_id = cursor.lastrowid
+
+        new_stock = max(0, ingredient['stock_quantity'] - quantity)
+        cursor.execute("UPDATE ingredients SET stock_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                      (new_stock, ingredient_id))
+
+        self._record_stock_transaction(
+            ingredient_id,
+            'waste',
+            -quantity,
+            ingredient['cost_price'],
+            'waste',
+            waste_id,
+            remark=f"损耗: {reason}" if reason else "损耗"
+        )
+
+        self.conn.commit()
+        return waste_id
+
+    def add_sales_data(self, sale_date: str, recipe_id: int, cup_size_id: int,
+                       quantity: int, revenue: float = 0):
+        cursor = self.conn.cursor()
+        recipe_cost = self.calculate_recipe_cost(recipe_id, cup_size_id)
+        cost = round(recipe_cost * quantity, 2)
+
+        cursor.execute('''
+            INSERT INTO sales_data (sale_date, recipe_id, cup_size_id, quantity, revenue, cost)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (sale_date, recipe_id, cup_size_id, quantity, revenue, cost))
+        sale_id = cursor.lastrowid
+
+        cursor.execute('''
+            SELECT ri.ingredient_id, ri.base_quantity * cs.multiplier as used_qty, i.cost_price
+            FROM recipe_ingredients ri
+            JOIN cup_sizes cs ON cs.id = ?
+            JOIN ingredients i ON i.id = ri.ingredient_id
+            WHERE ri.recipe_id = ?
+        ''', (cup_size_id, recipe_id))
+
+        for row in cursor.fetchall():
+            ing_id = row['ingredient_id']
+            used_qty = row['used_qty'] * quantity
+            cursor.execute("SELECT stock_quantity FROM ingredients WHERE id = ?", (ing_id,))
+            current = cursor.fetchone()['stock_quantity']
+            new_stock = max(0, current - used_qty)
+            cursor.execute("UPDATE ingredients SET stock_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                          (new_stock, ing_id))
+
+            cursor.execute("SELECT name FROM recipes WHERE id = ?", (recipe_id,))
+            rname = cursor.fetchone()['name']
+            cursor.execute("SELECT name FROM cup_sizes WHERE id = ?", (cup_size_id,))
+            cname = cursor.fetchone()['name']
+
+            self._record_stock_transaction(
+                ing_id,
+                'sale',
+                -used_qty,
+                row['cost_price'],
+                'sale',
+                sale_id,
+                remark=f"销售扣减: {rname} {cname} x{quantity}"
+            )
+
+        self.conn.commit()
+        return sale_id
+
+    def add_purchase_record(self, purchase_date: str, ingredient_id: int, quantity: float,
+                            unit_price: float, supplier: str = '', remark: str = ''):
+        cursor = self.conn.cursor()
+        total_cost = round(quantity * unit_price, 2)
+        cursor.execute('''
+            INSERT INTO purchase_records 
+            (purchase_date, ingredient_id, quantity, unit_price, total_cost, 
+             status, supplier, remark)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+        ''', (purchase_date, ingredient_id, quantity, unit_price, total_cost, supplier, remark))
+        self.conn.commit()
+        return cursor.lastrowid
+
+    def get_purchase_records(self, status: str = None, start_date: str = None, end_date: str = None):
+        cursor = self.conn.cursor()
+        sql = '''
+            SELECT pr.*, i.name as ingredient_name, i.unit, i.spec
+            FROM purchase_records pr
+            JOIN ingredients i ON i.id = pr.ingredient_id
+            WHERE 1=1
+        '''
+        params = []
+        if status:
+            sql += " AND pr.status = ?"
+            params.append(status)
+        if start_date:
+            sql += " AND pr.purchase_date >= ?"
+            params.append(start_date)
+        if end_date:
+            sql += " AND pr.purchase_date <= ?"
+            params.append(end_date)
+        sql += " ORDER BY pr.purchase_date DESC, pr.id DESC"
+        cursor.execute(sql, params)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def confirm_purchase(self, purchase_id: int):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM purchase_records WHERE id = ? AND status = 'pending'", (purchase_id,))
+        pr = cursor.fetchone()
+        if not pr:
+            return False
+
+        ingredient = self.get_ingredient(pr['ingredient_id'])
+        if not ingredient:
+            return False
+
+        new_stock = ingredient['stock_quantity'] + pr['quantity']
+        cursor.execute('''
+            UPDATE ingredients SET stock_quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+        ''', (new_stock, pr['ingredient_id']))
+
+        cursor.execute('''
+            UPDATE purchase_records SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP WHERE id = ?
+        ''', (purchase_id,))
+
+        cursor.execute("SELECT name FROM ingredients WHERE id = ?", (pr['ingredient_id'],))
+        iname = cursor.fetchone()['name']
+
+        self._record_stock_transaction(
+            pr['ingredient_id'],
+            'purchase',
+            pr['quantity'],
+            pr['unit_price'],
+            'purchase',
+            purchase_id,
+            remark=f"采购入库: {iname} +{pr['quantity']}{ingredient['unit']}"
+        )
+
+        self.conn.commit()
+        return True
+
+    def get_stock_transactions(self, ingredient_id: int = None, start_date: str = None,
+                               end_date: str = None, limit: int = 200):
+        cursor = self.conn.cursor()
+        sql = '''
+            SELECT st.*, i.name as ingredient_name, i.unit
+            FROM stock_transactions st
+            JOIN ingredients i ON i.id = st.ingredient_id
+            WHERE 1=1
+        '''
+        params = []
+        if ingredient_id:
+            sql += " AND st.ingredient_id = ?"
+            params.append(ingredient_id)
+        if start_date:
+            sql += " AND st.transaction_date >= ?"
+            params.append(start_date)
+        if end_date:
+            sql += " AND st.transaction_date <= ?"
+            params.append(end_date)
+        sql += " ORDER BY st.transaction_date DESC, st.id DESC LIMIT ?"
+        params.append(limit)
+        cursor.execute(sql, params)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_sales_analysis(self, start_date: str, end_date: str, group_id: int = None,
+                           cup_size_id: int = None):
+        cursor = self.conn.cursor()
+        sql = '''
+            SELECT 
+                r.id as recipe_id,
+                r.name as recipe_name,
+                cs.id as cup_size_id,
+                cs.name as cup_size_name,
+                cs.volume_ml,
+                mg.name as group_name,
+                SUM(sd.quantity) as total_quantity,
+                SUM(sd.revenue) as total_revenue,
+                SUM(sd.cost) as total_cost,
+                (SUM(sd.revenue) - SUM(sd.cost)) as total_profit,
+                CASE WHEN SUM(sd.revenue) > 0 
+                     THEN ROUND((SUM(sd.revenue) - SUM(sd.cost)) / SUM(sd.revenue) * 100, 2)
+                     ELSE 0 END as profit_margin
+            FROM sales_data sd
+            JOIN recipes r ON r.id = sd.recipe_id
+            JOIN cup_sizes cs ON cs.id = sd.cup_size_id
+            LEFT JOIN menu_groups mg ON mg.id = r.group_id
+            WHERE sd.sale_date BETWEEN ? AND ?
+        '''
+        params = [start_date, end_date]
+        if group_id:
+            sql += " AND r.group_id = ?"
+            params.append(group_id)
+        if cup_size_id:
+            sql += " AND sd.cup_size_id = ?"
+            params.append(cup_size_id)
+        sql += '''
+            GROUP BY sd.recipe_id, sd.cup_size_id, r.id, r.name, cs.id, cs.name, cs.volume_ml, mg.name
+            ORDER BY total_quantity DESC, total_revenue DESC
+        '''
+        cursor.execute(sql, params)
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_daily_sales_trend(self, recipe_id: int, cup_size_id: int, days: int = 7):
+        cursor = self.conn.cursor()
+        cursor.execute(f'''
+            SELECT 
+                sd.sale_date,
+                SUM(sd.quantity) as quantity,
+                SUM(sd.revenue) as revenue,
+                SUM(sd.cost) as cost
+            FROM sales_data sd
+            WHERE sd.recipe_id = ? AND sd.cup_size_id = ?
+              AND sd.sale_date >= DATE('now', '-{days} days')
+            GROUP BY sd.sale_date
+            ORDER BY sd.sale_date ASC
+        ''', (recipe_id, cup_size_id))
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_daily_sales_summary(self, start_date: str, end_date: str):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT 
+                sd.sale_date,
+                SUM(sd.quantity) as total_cups,
+                SUM(sd.revenue) as total_revenue,
+                SUM(sd.cost) as total_cost,
+                (SUM(sd.revenue) - SUM(sd.cost)) as total_profit,
+                CASE WHEN SUM(sd.revenue) > 0 
+                     THEN ROUND((SUM(sd.revenue) - SUM(sd.cost)) / SUM(sd.revenue) * 100, 2)
+                     ELSE 0 END as profit_margin
+            FROM sales_data sd
+            WHERE sd.sale_date BETWEEN ? AND ?
+            GROUP BY sd.sale_date
+            ORDER BY sd.sale_date ASC
+        ''', (start_date, end_date))
+        return [dict(row) for row in cursor.fetchall()]

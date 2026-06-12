@@ -125,15 +125,13 @@ def init_sample_data():
         for recipe in recipes[:5]:
             for cup in cup_sizes[:2]:
                 qty = 5 + hash(recipe['name'] + str(day_offset)) % 15
-                cost = db.calculate_recipe_cost(recipe['id'], cup['id']) * qty
                 revenue = recipe['base_price'] * cup['multiplier'] * qty
                 db.add_sales_data(
                     sale_date.isoformat(),
                     recipe['id'],
                     cup['id'],
                     qty,
-                    round(revenue, 2),
-                    round(cost, 2)
+                    round(revenue, 2)
                 )
     
     print("示例数据初始化完成！")

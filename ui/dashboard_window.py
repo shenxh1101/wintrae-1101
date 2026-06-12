@@ -197,6 +197,95 @@ class SalesImportDialog(QDialog):
         )
 
 
+class SalesTrendDialog(QDialog):
+    def __init__(self, recipe_id: int, cup_size_id: int, recipe_name: str, 
+                 cup_size_name: str, days: int = 14, parent=None):
+        super().__init__(parent)
+        self.db = Database()
+        self.recipe_id = recipe_id
+        self.cup_size_id = cup_size_id
+        self.recipe_name = recipe_name
+        self.cup_size_name = cup_size_name
+        self.days = days
+        self.setWindowTitle(f"销售趋势 - {recipe_name} ({cup_size_name})")
+        self.setMinimumSize(700, 450)
+        self._init_ui()
+        self._refresh_data()
+
+    def _init_ui(self):
+        layout = QVBoxLayout()
+
+        summary_layout = QHBoxLayout()
+        self.summary_label = QLabel("")
+        self.summary_label.setStyleSheet("font-size: 14px; font-weight: bold;")
+        summary_layout.addWidget(self.summary_label)
+        summary_layout.addStretch()
+        layout.addLayout(summary_layout)
+
+        chart_group = QGroupBox(f"最近 {self.days} 天销售趋势")
+        chart_layout = QVBoxLayout()
+        self.chart = BarChartWidget()
+        chart_layout.addWidget(self.chart)
+        chart_group.setLayout(chart_layout)
+        layout.addWidget(chart_group, 1)
+
+        table_group = QGroupBox("每日明细")
+        table_layout = QVBoxLayout()
+        self.detail_table = QTableWidget()
+        self.detail_table.setColumnCount(5)
+        self.detail_table.setHorizontalHeaderLabels(["日期", "销量(杯)", "销售额(元)", "成本(元)", "毛利(元)"])
+        self.detail_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.detail_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.detail_table.setAlternatingRowColors(True)
+        table_layout.addWidget(self.detail_table)
+        table_group.setLayout(table_layout)
+        layout.addWidget(table_group, 1)
+
+        btn_layout = QHBoxLayout()
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        btn_layout.addStretch()
+        btn_layout.addWidget(close_btn)
+        layout.addLayout(btn_layout)
+
+        self.setLayout(layout)
+
+    def _refresh_data(self):
+        trend_data = self.db.get_daily_sales_trend(
+            self.recipe_id, self.cup_size_id, self.days
+        )
+
+        total_qty = sum(d['quantity'] for d in trend_data)
+        total_rev = sum(d['revenue'] for d in trend_data)
+        total_cost = sum(d['cost'] for d in trend_data)
+        total_profit = total_rev - total_cost
+
+        self.summary_label.setText(
+            f"统计时段: {self.days}天 | 总销量: {total_qty} 杯 | 总销售额: ¥{total_rev:,.2f} | "
+            f"总成本: ¥{total_cost:,.2f} | 总毛利: ¥{total_profit:,.2f}"
+        )
+
+        chart_labels = []
+        chart_values = []
+        for d in trend_data:
+            chart_labels.append(d['sale_date'][5:])
+            chart_values.append(d['quantity'])
+        self.chart.set_data(chart_labels, chart_values, f"{self.recipe_name} 销量")
+
+        self.detail_table.setRowCount(len(trend_data))
+        for i, d in enumerate(trend_data):
+            profit = d['revenue'] - d['cost']
+            self.detail_table.setItem(i, 0, QTableWidgetItem(d['sale_date']))
+            self.detail_table.setItem(i, 1, QTableWidgetItem(str(d['quantity'])))
+            self.detail_table.setItem(i, 2, QTableWidgetItem(f"¥{d['revenue']:,.2f}"))
+            self.detail_table.setItem(i, 3, QTableWidgetItem(f"¥{d['cost']:,.2f}"))
+            self.detail_table.setItem(i, 4, QTableWidgetItem(f"¥{profit:,.2f}"))
+
+            if profit < 0:
+                for j in range(5):
+                    self.detail_table.item(i, j).setForeground(QBrush(QColor("#E53935")))
+
+
 class StatCard(QFrame):
     def __init__(self, title, value, subtitle="", color="#2196F3", parent=None):
         super().__init__(parent)
@@ -449,7 +538,69 @@ class DashboardWindow(QWidget):
         compare_row.addWidget(compare_group)
         
         content_layout.addLayout(compare_row)
-        
+
+        analysis_group = QGroupBox("📊 多维度销售分析")
+        analysis_layout = QVBoxLayout()
+
+        analysis_toolbar = QHBoxLayout()
+
+        analysis_toolbar.addWidget(QLabel("日期:"))
+        self.analysis_start = QDateEdit()
+        self.analysis_start.setDate(QDate.currentDate().addDays(-7))
+        self.analysis_start.setCalendarPopup(True)
+        self.analysis_start.dateChanged.connect(self._refresh_sales_analysis)
+        analysis_toolbar.addWidget(self.analysis_start)
+        analysis_toolbar.addWidget(QLabel("至"))
+        self.analysis_end = QDateEdit()
+        self.analysis_end.setDate(QDate.currentDate())
+        self.analysis_end.setCalendarPopup(True)
+        self.analysis_end.dateChanged.connect(self._refresh_sales_analysis)
+        analysis_toolbar.addWidget(self.analysis_end)
+
+        analysis_toolbar.addSpacing(20)
+        analysis_toolbar.addWidget(QLabel("菜单分组:"))
+        self.analysis_group = QComboBox()
+        self.analysis_group.addItem("全部分组", None)
+        for g in self.db.get_menu_groups():
+            self.analysis_group.addItem(g['name'], g['id'])
+        self.analysis_group.currentIndexChanged.connect(self._refresh_sales_analysis)
+        analysis_toolbar.addWidget(self.analysis_group)
+
+        analysis_toolbar.addSpacing(20)
+        analysis_toolbar.addWidget(QLabel("杯型:"))
+        self.analysis_cup = QComboBox()
+        self.analysis_cup.addItem("全部杯型", None)
+        for cup in self.db.get_cup_sizes():
+            self.analysis_cup.addItem(cup['name'], cup['id'])
+        self.analysis_cup.currentIndexChanged.connect(self._refresh_sales_analysis)
+        analysis_toolbar.addWidget(self.analysis_cup)
+
+        analysis_toolbar.addStretch()
+        self.analysis_stats = QLabel("")
+        self.analysis_stats.setStyleSheet("font-weight: bold; color: #1976D2;")
+        analysis_toolbar.addWidget(self.analysis_stats)
+
+        analysis_layout.addLayout(analysis_toolbar)
+
+        self.analysis_table = QTableWidget()
+        self.analysis_table.setColumnCount(9)
+        self.analysis_table.setHorizontalHeaderLabels([
+            "饮品名称", "杯型", "销量(杯)", "销售额(元)", "成本(元)", "毛利(元)", "毛利率(%)", "菜单分组", "状态"
+        ])
+        self.analysis_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.analysis_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.analysis_table.setAlternatingRowColors(True)
+        self.analysis_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.analysis_table.doubleClicked.connect(self._on_analysis_row_clicked)
+        analysis_layout.addWidget(self.analysis_table, 1)
+
+        tip = QLabel("💡 双击某行查看该饮品最近14天销售趋势")
+        tip.setStyleSheet("color: #888; font-size: 11px; padding: 4px;")
+        analysis_layout.addWidget(tip)
+
+        analysis_group.setLayout(analysis_layout)
+        content_layout.addWidget(analysis_group)
+
         bottom_row = QHBoxLayout()
         
         stock_group = QGroupBox("库存压力")
@@ -517,6 +668,7 @@ class DashboardWindow(QWidget):
         self._refresh_best_sellers()
         self._refresh_sales_trend()
         self._refresh_sales_compare()
+        self._refresh_sales_analysis()
         self._refresh_stock_status()
         self._refresh_price_suggestions()
     
@@ -848,7 +1000,92 @@ class DashboardWindow(QWidget):
                 item = self.price_table.item(row, col)
                 if item:
                     item.setBackground(bg)
-    
+
+    def _refresh_sales_analysis(self):
+        start_date = self.analysis_start.date().toPython().isoformat()
+        end_date = self.analysis_end.date().toPython().isoformat()
+        group_id = self.analysis_group.currentData()
+        cup_size_id = self.analysis_cup.currentData()
+
+        analysis_data = self.db.get_sales_analysis(start_date, end_date, group_id, cup_size_id)
+
+        self.analysis_table.setRowCount(len(analysis_data))
+
+        total_qty = 0
+        total_rev = 0.0
+        total_cost = 0.0
+        low_margin_count = 0
+        loss_count = 0
+        low_threshold = float(self.db.get_setting('low_margin_threshold', '0.50'))
+
+        for row, item in enumerate(analysis_data):
+            total_qty += item['total_quantity']
+            total_rev += item['total_revenue']
+            total_cost += item['total_cost']
+
+            status = "正常"
+            status_color = QColor("#4CAF50")
+            bg_color = QColor(245, 250, 245)
+
+            margin = item['profit_margin']
+            if margin < 0:
+                status = "亏损"
+                status_color = QColor("#E53935")
+                bg_color = QColor(255, 235, 235)
+                loss_count += 1
+            elif margin < low_threshold * 100:
+                status = "低毛利"
+                status_color = QColor("#FF9800")
+                bg_color = QColor(255, 248, 230)
+                low_margin_count += 1
+
+            cup_text = f"{item['cup_size_name']} ({item['volume_ml']}ml)"
+
+            self.analysis_table.setItem(row, 0, QTableWidgetItem(item['recipe_name']))
+            self.analysis_table.setItem(row, 1, QTableWidgetItem(cup_text))
+            self.analysis_table.setItem(row, 2, QTableWidgetItem(f"{item['total_quantity']:,}"))
+            self.analysis_table.setItem(row, 3, QTableWidgetItem(f"¥{item['total_revenue']:,.2f}"))
+            self.analysis_table.setItem(row, 4, QTableWidgetItem(f"¥{item['total_cost']:,.2f}"))
+            self.analysis_table.setItem(row, 5, QTableWidgetItem(f"¥{item['total_profit']:,.2f}"))
+            self.analysis_table.setItem(row, 6, QTableWidgetItem(f"{item['profit_margin']:.1f}%"))
+            self.analysis_table.setItem(row, 7, QTableWidgetItem(item['group_name'] or "-"))
+
+            status_item = QTableWidgetItem(status)
+            status_item.setForeground(status_color)
+            self.analysis_table.setItem(row, 8, status_item)
+
+            for col in range(9):
+                cell_item = self.analysis_table.item(row, col)
+                if cell_item:
+                    cell_item.setBackground(bg_color)
+
+            self.analysis_table.item(row, 0).setData(Qt.UserRole, (
+                item['recipe_id'],
+                item['cup_size_id'],
+                item['recipe_name'],
+                item['cup_size_name']
+            ))
+
+        total_profit = total_rev - total_cost
+        avg_margin = (total_profit / total_rev * 100) if total_rev > 0 else 0
+        self.analysis_stats.setText(
+            f"合计: {len(analysis_data)} 款饮品 | 总销量: {total_qty:,} 杯 | "
+            f"总销售额: ¥{total_rev:,.2f} | 总毛利: ¥{total_profit:,.2f} | "
+            f"平均毛利: {avg_margin:.1f}% | 低毛利: {low_margin_count} 款 | 亏损: {loss_count} 款"
+        )
+
+    def _on_analysis_row_clicked(self, index):
+        row = index.row()
+        item = self.analysis_table.item(row, 0)
+        if not item:
+            return
+        data = item.data(Qt.UserRole)
+        if not data:
+            return
+        recipe_id, cup_size_id, recipe_name, cup_size_name = data
+        dlg = SalesTrendDialog(recipe_id, cup_size_id, recipe_name, cup_size_name, 14, self)
+        dlg.exec()
+
     def _import_sales_data(self):
         dialog = SalesImportDialog(self)
         if dialog.exec() == QDialog.Accepted:

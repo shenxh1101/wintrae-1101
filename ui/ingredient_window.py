@@ -184,6 +184,157 @@ class IngredientDialog(QDialog):
         }
 
 
+class StockHistoryDialog(QDialog):
+    def __init__(self, ingredient_id: int = None, ingredient_name: str = None, parent=None):
+        super().__init__(parent)
+        self.db = Database()
+        self.ingredient_id = ingredient_id
+        self.setWindowTitle(
+            f"库存流水 - {ingredient_name}" if ingredient_name else "库存流水"
+        )
+        self.setMinimumSize(850, 550)
+        self._init_ui()
+        self._refresh_data()
+
+    def _init_ui(self):
+        from PySide6.QtWidgets import QDateEdit, QCheckBox
+        from PySide6.QtCore import QDate
+
+        layout = QVBoxLayout()
+
+        toolbar = QHBoxLayout()
+
+        if not self.ingredient_id:
+            toolbar.addWidget(QLabel("原料:"))
+            self.ingredient_combo = QComboBox()
+            self.ingredient_combo.addItem("全部原料", None)
+            for ing in self.db.get_all_ingredients():
+                self.ingredient_combo.addItem(f"{ing['name']}", ing['id'])
+            self.ingredient_combo.currentIndexChanged.connect(self._refresh_data)
+            toolbar.addWidget(self.ingredient_combo)
+            toolbar.addSpacing(20)
+
+        toolbar.addWidget(QLabel("日期:"))
+        self.start_date = QDateEdit()
+        self.start_date.setDate(QDate.currentDate().addDays(-30))
+        self.start_date.setCalendarPopup(True)
+        self.start_date.dateChanged.connect(self._refresh_data)
+        toolbar.addWidget(self.start_date)
+        toolbar.addWidget(QLabel("至"))
+        self.end_date = QDateEdit()
+        self.end_date.setDate(QDate.currentDate())
+        self.end_date.setCalendarPopup(True)
+        self.end_date.dateChanged.connect(self._refresh_data)
+        toolbar.addWidget(self.end_date)
+
+        toolbar.addSpacing(20)
+        self.show_initial = QCheckBox("显示初始库存")
+        self.show_initial.setChecked(True)
+        self.show_initial.stateChanged.connect(self._refresh_data)
+        toolbar.addWidget(self.show_initial)
+
+        toolbar.addStretch()
+        self.summary_label = QLabel("")
+        self.summary_label.setStyleSheet("font-weight: bold; color: #1976D2;")
+        toolbar.addWidget(self.summary_label)
+
+        layout.addLayout(toolbar)
+
+        self.table = QTableWidget()
+        self.table.setColumnCount(8)
+        self.table.setHorizontalHeaderLabels([
+            "日期", "原料名称", "变动类型", "变动数量", "变动后库存", "单价", "备注", "时间"
+        ])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        layout.addWidget(self.table, 1)
+
+        legend_layout = QHBoxLayout()
+        legend_layout.addWidget(QLabel(
+            "📋 变动类型：initial=初始库存 | purchase=采购入库 | sale=销售扣减 | "
+            "waste=损耗 | adjust=库存调整 | other=其他"
+        ))
+        legend_layout.addStretch()
+        layout.addLayout(legend_layout)
+
+        btn_layout = QHBoxLayout()
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        btn_layout.addStretch()
+        btn_layout.addWidget(close_btn)
+        layout.addLayout(btn_layout)
+
+        self.setLayout(layout)
+
+    def _refresh_data(self):
+        ing_id = self.ingredient_id
+        if not ing_id and hasattr(self, 'ingredient_combo'):
+            ing_id = self.ingredient_combo.currentData()
+
+        start_date = self.start_date.date().toPython().isoformat()
+        end_date = self.end_date.date().toPython().isoformat()
+
+        transactions = self.db.get_stock_transactions(
+            ing_id, start_date, end_date, limit=500
+        )
+
+        if not self.show_initial.isChecked():
+            transactions = [t for t in transactions if t['change_type'] != 'initial']
+
+        self.table.setRowCount(len(transactions))
+
+        type_map = {
+            'initial': ('初始库存', QColor("#2196F3"), QColor(235, 245, 255)),
+            'purchase': ('采购入库', QColor("#4CAF50"), QColor(235, 250, 235)),
+            'sale': ('销售扣减', QColor("#FF9800"), QColor(255, 248, 230)),
+            'waste': ('损耗', QColor("#E53935"), QColor(255, 235, 235)),
+            'adjust': ('库存调整', QColor("#9C27B0"), QColor(250, 240, 255)),
+            'other': ('其他', QColor("#757575"), QColor(245, 245, 245)),
+        }
+
+        total_in = 0.0
+        total_out = 0.0
+        current_balance = 0.0
+
+        for row, t in enumerate(reversed(transactions)):
+            type_info = type_map.get(t['change_type'], (t['change_type'], QColor("#757575"), QColor(245, 245, 245)))
+            type_name, type_color, type_bg = type_info
+
+            qty = t['change_quantity']
+            if qty > 0:
+                total_in += qty
+                qty_text = f"+{qty:.2f} {t['unit']}"
+            else:
+                total_out += abs(qty)
+                qty_text = f"{qty:.2f} {t['unit']}"
+
+            if row == len(transactions) - 1:
+                current_balance = t['balance_after']
+
+            items = [
+                QTableWidgetItem(t['transaction_date']),
+                QTableWidgetItem(t['ingredient_name']),
+                QTableWidgetItem(type_name),
+                QTableWidgetItem(qty_text),
+                QTableWidgetItem(f"{t['balance_after']:.2f} {t['unit']}"),
+                QTableWidgetItem(f"¥{t['unit_price']:.4f}" if t['unit_price'] else "-"),
+                QTableWidgetItem(t['remark'] or ""),
+                QTableWidgetItem(t.get('created_at', '')[11:16] if t.get('created_at') else ""),
+            ]
+
+            for col, item in enumerate(items):
+                item.setForeground(type_color)
+                item.setBackground(type_bg)
+                self.table.setItem(row, col, item)
+
+        net_change = total_in - total_out
+        self.summary_label.setText(
+            f"共 {len(transactions)} 条记录 | 入库: +{total_in:.2f} | 出库: -{total_out:.2f} | "
+            f"净变动: {net_change:+.2f} | 当前结存: {current_balance:.2f}"
+        )
+
+
 class IngredientWindow(QWidget):
     data_changed = Signal()
     
@@ -230,6 +381,14 @@ class IngredientWindow(QWidget):
         self.delete_btn = QPushButton("删除")
         self.delete_btn.clicked.connect(self._delete_ingredient)
         toolbar.addWidget(self.delete_btn)
+
+        self.history_btn = QPushButton("📜 库存流水")
+        self.history_btn.clicked.connect(self._show_stock_history)
+        toolbar.addWidget(self.history_btn)
+
+        self.history_selected_btn = QPushButton("🔍 查看流水")
+        self.history_selected_btn.clicked.connect(self._show_selected_history)
+        toolbar.addWidget(self.history_selected_btn)
         
         right_layout.addLayout(toolbar)
         
@@ -379,6 +538,21 @@ class IngredientWindow(QWidget):
             self.db.delete_ingredient(ing_id)
             self._refresh_table()
             self.data_changed.emit()
-    
+
+    def _show_stock_history(self):
+        dlg = StockHistoryDialog(parent=self)
+        dlg.exec()
+
+    def _show_selected_history(self):
+        ing_id = self._get_selected_id()
+        if not ing_id:
+            QMessageBox.warning(self, "提示", "请先选择一个原料")
+            return
+        ing = self.db.get_ingredient(ing_id)
+        if not ing:
+            return
+        dlg = StockHistoryDialog(ing_id, ing['name'], self)
+        dlg.exec()
+
     def refresh(self):
         self._load_data()

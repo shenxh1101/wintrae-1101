@@ -79,6 +79,106 @@ class WasteRecordDialog(QDialog):
         }
 
 
+class PurchaseConfirmDialog(QDialog):
+    def __init__(self, ingredient_id: int = None, ingredient_name: str = None, 
+                 suggested_qty: float = 0, unit: str = "", parent=None):
+        super().__init__(parent)
+        self.db = Database()
+        self.ingredient_id = ingredient_id
+        self.setWindowTitle(
+            f"采购入库 - {ingredient_name}" if ingredient_name else "采购入库"
+        )
+        self.setMinimumWidth(420)
+        self._init_ui(ingredient_name, suggested_qty, unit)
+
+    def _init_ui(self, ingredient_name, suggested_qty, unit):
+        layout = QFormLayout()
+
+        self.date_edit = QDateEdit()
+        self.date_edit.setDate(QDate.currentDate())
+        self.date_edit.setCalendarPopup(True)
+        layout.addRow("采购日期:", self.date_edit)
+
+        if not self.ingredient_id:
+            self.ingredient_combo = QComboBox()
+            for ing in self.db.get_all_ingredients():
+                self.ingredient_combo.addItem(
+                    f"{ing['name']} (库存: {ing['stock_quantity']:.2f} {ing['unit']})",
+                    ing['id']
+                )
+            layout.addRow("原料:", self.ingredient_combo)
+        else:
+            layout.addRow("原料:", QLabel(ingredient_name or ""))
+
+        self.quantity_spin = QDoubleSpinBox()
+        self.quantity_spin.setRange(0, 100000)
+        self.quantity_spin.setDecimals(2)
+        self.quantity_spin.setSingleStep(1)
+        self.quantity_spin.setValue(suggested_qty)
+        self.quantity_spin.setSuffix(f" {unit}" if unit else "")
+        layout.addRow("入库数量:", self.quantity_spin)
+
+        self.unit_price_spin = QDoubleSpinBox()
+        self.unit_price_spin.setRange(0, 10000)
+        self.unit_price_spin.setDecimals(4)
+        self.unit_price_spin.setSuffix(" 元")
+        self.unit_price_spin.valueChanged.connect(self._update_total)
+        layout.addRow("单价:", self.unit_price_spin)
+
+        self.total_label = QLabel("¥0.00")
+        self.total_label.setStyleSheet("font-weight: bold; color: #1976D2; font-size: 14px;")
+        layout.addRow("预估总价:", self.total_label)
+
+        self.supplier_edit = QLineEdit()
+        self.supplier_edit.setPlaceholderText("可选，供应商名称")
+        layout.addRow("供应商:", self.supplier_edit)
+
+        self.remark_edit = QTextEdit()
+        self.remark_edit.setMaximumHeight(50)
+        self.remark_edit.setPlaceholderText("可选，备注信息")
+        layout.addRow("备注:", self.remark_edit)
+
+        btn_layout = QHBoxLayout()
+        self.ok_btn = QPushButton("确认入库")
+        self.ok_btn.clicked.connect(self._on_ok)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_layout.addStretch()
+        btn_layout.addWidget(self.ok_btn)
+        btn_layout.addWidget(self.cancel_btn)
+
+        main_layout = QVBoxLayout()
+        main_layout.addLayout(layout)
+        main_layout.addLayout(btn_layout)
+        self.setLayout(main_layout)
+
+    def _update_total(self):
+        total = self.quantity_spin.value() * self.unit_price_spin.value()
+        self.total_label.setText(f"¥{total:,.2f}")
+
+    def _on_ok(self):
+        if self.quantity_spin.value() <= 0:
+            QMessageBox.warning(self, "提示", "请输入大于0的入库数量")
+            return
+        if self.unit_price_spin.value() <= 0:
+            QMessageBox.warning(self, "提示", "请输入单价")
+            return
+        self.accept()
+
+    def get_data(self):
+        ing_id = self.ingredient_id
+        if not ing_id and hasattr(self, 'ingredient_combo'):
+            ing_id = self.ingredient_combo.currentData()
+        return {
+            'purchase_date': self.date_edit.date().toString("yyyy-MM-dd"),
+            'ingredient_id': ing_id,
+            'quantity': self.quantity_spin.value(),
+            'unit_price': self.unit_price_spin.value(),
+            'supplier': self.supplier_edit.text().strip(),
+            'remark': self.remark_edit.toPlainText().strip(),
+        }
+
+
 class LabelPrintDialog(QDialog):
     def __init__(self, parent=None, prep_items=None, context="prep"):
         super().__init__(parent)
@@ -342,6 +442,7 @@ class PrepWindow(QWidget):
         self.tabs.addTab(self._create_forecast_tab(), "销量预测")
         self.tabs.addTab(self._create_prep_tab(), "备料清单")
         self.tabs.addTab(self._create_purchase_tab(), "采购清单")
+        self.tabs.addTab(self._create_purchase_records_tab(), "采购记录")
         self.tabs.addTab(self._create_waste_tab(), "损耗记录")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         
@@ -412,7 +513,7 @@ class PrepWindow(QWidget):
         
         top_layout.addStretch()
         
-        self.print_label_btn = QPushButton("打印备料标签")
+        self.print_label_btn = QPushButton("🖨️ 打印标签")
         self.print_label_btn.clicked.connect(self._print_prep_labels)
         top_layout.addWidget(self.print_label_btn)
         
@@ -469,6 +570,14 @@ class PrepWindow(QWidget):
         self.export_purchase_btn = QPushButton("导出采购单")
         self.export_purchase_btn.clicked.connect(self._export_purchase_list)
         top_layout.addWidget(self.export_purchase_btn)
+
+        self.stockin_selected_btn = QPushButton("✅ 入库选中")
+        self.stockin_selected_btn.clicked.connect(self._stockin_selected)
+        top_layout.addWidget(self.stockin_selected_btn)
+
+        self.stockin_all_btn = QPushButton("📦 一键入库全部")
+        self.stockin_all_btn.clicked.connect(self._stockin_all)
+        top_layout.addWidget(self.stockin_all_btn)
         
         layout.addLayout(top_layout)
         
@@ -479,6 +588,7 @@ class PrepWindow(QWidget):
         ])
         self.purchase_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.purchase_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.purchase_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.purchase_table.setAlternatingRowColors(True)
         layout.addWidget(self.purchase_table, 1)
         
@@ -767,15 +877,14 @@ class PrepWindow(QWidget):
     def _print_prep_labels(self):
         items = []
         for row in range(self.prep_table.rowCount()):
-            name = self.prep_table.item(row, 0).text()
-            unit = self.prep_table.item(row, 2).text()
-            qty = float(self.prep_table.item(row, 3).text())
-            items.append({'name': name, 'quantity': qty, 'unit': unit})
-        
-        if not items:
-            QMessageBox.information(self, "提示", "没有可打印的备料项")
-            return
-        
+            item = self.prep_table.item(row, 0)
+            if item:
+                name = item.text()
+                unit = self.prep_table.item(row, 2).text() if self.prep_table.item(row, 2) else ""
+                qty_item = self.prep_table.item(row, 3)
+                qty = float(qty_item.text()) if qty_item else 0
+                items.append({'name': name, 'quantity': qty, 'unit': unit})
+
         dialog = LabelPrintDialog(self, items)
         dialog.exec()
     
@@ -859,10 +968,220 @@ class PrepWindow(QWidget):
         
         self.waste_summary.setText(f"共 {len(records)} 条损耗记录")
     
+    def _create_purchase_records_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout()
+
+        toolbar = QHBoxLayout()
+
+        toolbar.addWidget(QLabel("状态:"))
+        self.purchase_record_status = QComboBox()
+        self.purchase_record_status.addItem("全部", None)
+        self.purchase_record_status.addItem("待入库", "pending")
+        self.purchase_record_status.addItem("已入库", "confirmed")
+        self.purchase_record_status.currentIndexChanged.connect(self._load_purchase_records)
+        toolbar.addWidget(self.purchase_record_status)
+
+        toolbar.addSpacing(20)
+        toolbar.addWidget(QLabel("日期:"))
+        self.pr_start_date = QDateEdit()
+        self.pr_start_date.setDate(QDate.currentDate().addDays(-30))
+        self.pr_start_date.setCalendarPopup(True)
+        self.pr_start_date.dateChanged.connect(self._load_purchase_records)
+        toolbar.addWidget(self.pr_start_date)
+        toolbar.addWidget(QLabel("至"))
+        self.pr_end_date = QDateEdit()
+        self.pr_end_date.setDate(QDate.currentDate())
+        self.pr_end_date.setCalendarPopup(True)
+        self.pr_end_date.dateChanged.connect(self._load_purchase_records)
+        toolbar.addWidget(self.pr_end_date)
+
+        toolbar.addStretch()
+        self.manual_stockin_btn = QPushButton("➕ 手动入库")
+        self.manual_stockin_btn.clicked.connect(self._manual_stockin)
+        toolbar.addWidget(self.manual_stockin_btn)
+
+        layout.addLayout(toolbar)
+
+        self.purchase_records_table = QTableWidget()
+        self.purchase_records_table.setColumnCount(10)
+        self.purchase_records_table.setHorizontalHeaderLabels([
+            "ID", "采购日期", "原料名称", "数量", "单位", "单价", "总价", "供应商", "状态", "操作"
+        ])
+        self.purchase_records_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.purchase_records_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.purchase_records_table.setAlternatingRowColors(True)
+        self.purchase_records_table.setColumnHidden(0, True)
+        self.purchase_records_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        layout.addWidget(self.purchase_records_table, 1)
+
+        summary_layout = QHBoxLayout()
+        self.purchase_records_summary = QLabel("")
+        self.purchase_records_summary.setStyleSheet("font-weight: bold; color: #1976D2;")
+        summary_layout.addWidget(self.purchase_records_summary)
+        summary_layout.addStretch()
+        layout.addLayout(summary_layout)
+
+        widget.setLayout(layout)
+        return widget
+
+    def _stockin_selected(self):
+        rows = self.purchase_table.selectionModel().selectedRows()
+        if not rows:
+            QMessageBox.warning(self, "提示", "请先选择要入库的原料行")
+            return
+
+        success = 0
+        for index in rows:
+            row = index.row()
+            ing_name_item = self.purchase_table.item(row, 0)
+            qty_item = self.purchase_table.item(row, 5)
+            if not ing_name_item or not qty_item:
+                continue
+            try:
+                purchase_qty = float(qty_item.text())
+                if purchase_qty <= 0:
+                    continue
+            except:
+                continue
+
+            ing = self.db.get_ingredient_by_name(ing_name_item.text())
+            if not ing:
+                continue
+
+            dlg = PurchaseConfirmDialog(
+                ing['id'], ing['name'], purchase_qty, ing['unit'], self
+            )
+            if dlg.exec() == QDialog.Accepted:
+                data = dlg.get_data()
+                pr_id = self.db.add_purchase_record(**data)
+                self.db.confirm_purchase(pr_id)
+                success += 1
+
+        if success > 0:
+            self._calculate_purchase()
+            self.data_changed.emit()
+            QMessageBox.information(self, "成功", f"已入库 {success} 种原料")
+
+    def _stockin_all(self):
+        items_needing = []
+        for row in range(self.purchase_table.rowCount()):
+            ing_name_item = self.purchase_table.item(row, 0)
+            qty_item = self.purchase_table.item(row, 5)
+            if not ing_name_item or not qty_item:
+                continue
+            try:
+                purchase_qty = float(qty_item.text())
+                if purchase_qty <= 0:
+                    continue
+            except:
+                continue
+            ing = self.db.get_ingredient_by_name(ing_name_item.text())
+            if ing:
+                items_needing.append((ing, purchase_qty))
+
+        if not items_needing:
+            QMessageBox.information(self, "提示", "没有需要入库的原料")
+            return
+
+        reply = QMessageBox.question(
+            self, "确认",
+            f"将为 {len(items_needing)} 种原料创建采购单并入库。是否继续？\n"
+            + "\n".join([f"- {ing['name']}: {qty:.2f}{ing['unit']}" for ing, qty in items_needing[:5]])
+            + ("\n..." if len(items_needing) > 5 else ""),
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        success = 0
+        for ing, qty in items_needing:
+            unit_price = ing['cost_price']
+            pr_id = self.db.add_purchase_record(
+                date.today().isoformat(), ing['id'], qty, unit_price,
+                supplier=ing.get('supplier', '') or ''
+            )
+            self.db.confirm_purchase(pr_id)
+            success += 1
+
+        self._calculate_purchase()
+        self.data_changed.emit()
+        QMessageBox.information(self, "成功", f"已批量入库 {success} 种原料，库存已更新！")
+
+    def _manual_stockin(self):
+        dlg = PurchaseConfirmDialog(parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            data = dlg.get_data()
+            pr_id = self.db.add_purchase_record(**data)
+            self.db.confirm_purchase(pr_id)
+            self._load_purchase_records()
+            self.data_changed.emit()
+            QMessageBox.information(self, "成功", "原料入库完成！")
+
+    def _load_purchase_records(self):
+        status = self.purchase_record_status.currentData()
+        start_date = self.pr_start_date.date().toPython().isoformat()
+        end_date = self.pr_end_date.date().toPython().isoformat()
+
+        records = self.db.get_purchase_records(status, start_date, end_date)
+        self.purchase_records_table.setRowCount(len(records))
+
+        total_pending = 0
+        total_confirmed = 0
+        total_cost = 0.0
+
+        for row, r in enumerate(records):
+            self.purchase_records_table.setItem(row, 0, QTableWidgetItem(str(r['id'])))
+            self.purchase_records_table.setItem(row, 1, QTableWidgetItem(r['purchase_date']))
+            self.purchase_records_table.setItem(row, 2, QTableWidgetItem(r['ingredient_name']))
+            self.purchase_records_table.setItem(row, 3, QTableWidgetItem(f"{r['quantity']:.2f}"))
+            self.purchase_records_table.setItem(row, 4, QTableWidgetItem(r['unit']))
+            self.purchase_records_table.setItem(row, 5, QTableWidgetItem(f"¥{r['unit_price']:.4f}"))
+            self.purchase_records_table.setItem(row, 6, QTableWidgetItem(f"¥{r['total_cost']:.2f}"))
+            self.purchase_records_table.setItem(row, 7, QTableWidgetItem(r['supplier'] or ""))
+
+            status_text = "待入库" if r['status'] == 'pending' else "已入库"
+            status_color = QColor("#FF9800") if r['status'] == 'pending' else QColor("#4CAF50")
+            status_item = QTableWidgetItem(status_text)
+            status_item.setForeground(status_color)
+            self.purchase_records_table.setItem(row, 8, status_item)
+
+            btn_widget = QWidget()
+            btn_layout = QHBoxLayout(btn_widget)
+            btn_layout.setContentsMargins(4, 2, 4, 2)
+
+            if r['status'] == 'pending':
+                confirm_btn = QPushButton("确认入库")
+                confirm_btn.setStyleSheet("QPushButton { padding: 3px 10px; }")
+                confirm_btn.clicked.connect(lambda checked, rid=r['id']: self._confirm_purchase_by_id(rid))
+                btn_layout.addWidget(confirm_btn)
+
+            btn_layout.addStretch()
+            self.purchase_records_table.setCellWidget(row, 9, btn_widget)
+
+            if r['status'] == 'pending':
+                total_pending += 1
+            else:
+                total_confirmed += 1
+                total_cost += r['total_cost']
+
+        self.purchase_records_summary.setText(
+            f"共 {len(records)} 条 | 待入库: {total_pending} | 已入库: {total_confirmed} | 已入库金额: ¥{total_cost:,.2f}"
+        )
+
+    def _confirm_purchase_by_id(self, purchase_id: int):
+        if self.db.confirm_purchase(purchase_id):
+            self._load_purchase_records()
+            self._calculate_purchase()
+            self.data_changed.emit()
+            QMessageBox.information(self, "成功", "已确认入库！")
+
     def _on_tab_changed(self, index):
         if index == 1:
             self._calculate_prep()
         elif index == 3:
+            self._load_purchase_records()
+        elif index == 4:
             self._load_waste_records()
     
     def refresh(self):
