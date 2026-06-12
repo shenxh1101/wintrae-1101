@@ -184,6 +184,161 @@ class IngredientDialog(QDialog):
         }
 
 
+class StockTakeDialog(QDialog):
+    def __init__(self, ingredient_id: int = None, parent=None):
+        super().__init__(parent)
+        self.db = Database()
+        self.ingredient_id = ingredient_id
+        self.setWindowTitle("库存盘点")
+        self.setMinimumWidth(550)
+        self._init_ui()
+
+    def _init_ui(self):
+        layout = QVBoxLayout()
+
+        if self.ingredient_id:
+            ing = self.db.get_ingredient(self.ingredient_id)
+            if ing:
+                info_group = QGroupBox("原料信息")
+                info_layout = QFormLayout()
+                info_layout.addRow("原料名称:", QLabel(ing['name']))
+                info_layout.addRow("分类:", QLabel(ing['category']))
+                info_layout.addRow("规格:", QLabel(ing['spec'] or "-"))
+                info_layout.addRow("当前系统库存:",
+                    QLabel(f"<b>{ing['stock_quantity']:.2f} {ing['unit']}</b>"))
+                info_group.setLayout(info_layout)
+                layout.addWidget(info_group)
+
+        input_group = QGroupBox("盘点录入")
+        input_layout = QFormLayout()
+
+        if not self.ingredient_id:
+            self.ingredient_combo = QComboBox()
+            for ing in self.db.get_all_ingredients():
+                self.ingredient_combo.addItem(
+                    f"{ing['name']} (当前库存: {ing['stock_quantity']:.2f}{ing['unit']})",
+                    ing['id']
+                )
+            self.ingredient_combo.currentIndexChanged.connect(self._on_ingredient_changed)
+            input_layout.addRow("选择原料:", self.ingredient_combo)
+
+        self.actual_qty_spin = QDoubleSpinBox()
+        self.actual_qty_spin.setRange(0, 999999.99)
+        self.actual_qty_spin.setDecimals(2)
+        self.actual_qty_spin.setSingleStep(1)
+        input_layout.addRow("实际盘点数量:", self.actual_qty_spin)
+
+        self.diff_label = QLabel("差异: 等待录入...")
+        self.diff_label.setStyleSheet("font-weight: bold;")
+        input_layout.addRow("差异数量:", self.diff_label)
+
+        self.diff_amount_label = QLabel("差异金额: 等待录入...")
+        input_layout.addRow("差异金额:", self.diff_amount_label)
+
+        if self.ingredient_id:
+            self.actual_qty_spin.valueChanged.connect(self._update_diff)
+            self._update_diff()
+
+        self.operator_edit = QLineEdit()
+        self.operator_edit.setPlaceholderText("可选，盘点人")
+        input_layout.addRow("盘点人:", self.operator_edit)
+
+        self.remark_edit = QLineEdit()
+        self.remark_edit.setPlaceholderText("可选，盘点备注（如：过期、破损等）")
+        input_layout.addRow("备注:", self.remark_edit)
+
+        input_group.setLayout(input_layout)
+        layout.addWidget(input_group)
+
+        tip = QLabel("💡 保存后系统将自动生成库存调整流水，记录盘点前后的差异金额")
+        tip.setStyleSheet("color: #666; font-size: 11px; padding: 4px;")
+        layout.addWidget(tip)
+
+        btn_layout = QHBoxLayout()
+        self.ok_btn = QPushButton("确认盘点")
+        self.ok_btn.clicked.connect(self._on_ok)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_layout.addStretch()
+        btn_layout.addWidget(self.ok_btn)
+        btn_layout.addWidget(self.cancel_btn)
+        layout.addLayout(btn_layout)
+
+        self.setLayout(layout)
+
+    def _on_ingredient_changed(self):
+        ing_id = self.ingredient_combo.currentData()
+        if ing_id:
+            ing = self.db.get_ingredient(ing_id)
+            if ing:
+                self.actual_qty_spin.setValue(ing['stock_quantity'])
+
+    def _update_diff(self):
+        if not self.ingredient_id and not hasattr(self, 'ingredient_combo'):
+            return
+        ing_id = self.ingredient_id or self.ingredient_combo.currentData()
+        if not ing_id:
+            return
+
+        ing = self.db.get_ingredient(ing_id)
+        if not ing:
+            return
+
+        actual = self.actual_qty_spin.value()
+        old = ing['stock_quantity']
+        diff = actual - old
+        diff_amount = diff * ing['cost_price']
+
+        if diff > 0:
+            color = "#4CAF50"
+            prefix = "+"
+        elif diff < 0:
+            color = "#E53935"
+            prefix = ""
+        else:
+            color = "#757575"
+            prefix = ""
+
+        self.diff_label.setText(f"<span style='color:{color}'>{prefix}{diff:.2f} {ing['unit']}</span>")
+        self.diff_amount_label.setText(
+            f"<span style='color:{color}'>{prefix}¥{diff_amount:,.2f}</span>"
+        )
+
+    def _on_ok(self):
+        ing_id = self.ingredient_id
+        if not ing_id and hasattr(self, 'ingredient_combo'):
+            ing_id = self.ingredient_combo.currentData()
+
+        if not ing_id:
+            QMessageBox.warning(self, "提示", "请选择原料")
+            return
+
+        ing = self.db.get_ingredient(ing_id)
+        if not ing:
+            return
+
+        actual = self.actual_qty_spin.value()
+        diff = actual - ing['stock_quantity']
+
+        if diff == 0:
+            reply = QMessageBox.question(
+                self, "提示",
+                f"盘点数量与系统库存一致（{actual:.2f}{ing['unit']}），无需调整。\n是否仍要保存盘点记录？",
+                QMessageBox.Yes | QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                return
+
+        self.db.adjust_stock(
+            ing_id,
+            actual,
+            self.operator_edit.text().strip(),
+            self.remark_edit.text().strip()
+        )
+
+        self.accept()
+
+
 class StockHistoryDialog(QDialog):
     def __init__(self, ingredient_id: int = None, ingredient_name: str = None, parent=None):
         super().__init__(parent)
@@ -389,6 +544,14 @@ class IngredientWindow(QWidget):
         self.history_selected_btn = QPushButton("🔍 查看流水")
         self.history_selected_btn.clicked.connect(self._show_selected_history)
         toolbar.addWidget(self.history_selected_btn)
+
+        self.stock_take_btn = QPushButton("📋 库存盘点")
+        self.stock_take_btn.clicked.connect(self._show_stock_take)
+        toolbar.addWidget(self.stock_take_btn)
+
+        self.stock_take_selected_btn = QPushButton("🎯 盘点选中")
+        self.stock_take_selected_btn.clicked.connect(self._stock_take_selected)
+        toolbar.addWidget(self.stock_take_selected_btn)
         
         right_layout.addLayout(toolbar)
         
@@ -553,6 +716,27 @@ class IngredientWindow(QWidget):
             return
         dlg = StockHistoryDialog(ing_id, ing['name'], self)
         dlg.exec()
+
+    def _show_stock_take(self):
+        dlg = StockTakeDialog(parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            self._refresh_table()
+            self.data_changed.emit()
+            QMessageBox.information(self, "成功", "库存盘点完成，流水已生成")
+
+    def _stock_take_selected(self):
+        ing_id = self._get_selected_id()
+        if not ing_id:
+            QMessageBox.warning(self, "提示", "请先选择一个原料")
+            return
+        ing = self.db.get_ingredient(ing_id)
+        if not ing:
+            return
+        dlg = StockTakeDialog(ing_id, self)
+        if dlg.exec() == QDialog.Accepted:
+            self._refresh_table()
+            self.data_changed.emit()
+            QMessageBox.information(self, "成功", f"{ing['name']} 盘点完成")
 
     def refresh(self):
         self._load_data()

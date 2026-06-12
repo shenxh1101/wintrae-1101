@@ -808,6 +808,55 @@ class Database:
         self.conn.commit()
         return True
 
+    def adjust_stock(self, ingredient_id: int, actual_quantity: float,
+                     operator: str = '', remark: str = '') -> int:
+        cursor = self.conn.cursor()
+        ingredient = self.get_ingredient(ingredient_id)
+        if not ingredient:
+            return 0
+
+        old_stock = ingredient['stock_quantity']
+        change_qty = actual_quantity - old_stock
+        unit_price = ingredient['cost_price']
+
+        cursor.execute('''
+            UPDATE ingredients SET stock_quantity = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        ''', (actual_quantity, ingredient_id))
+
+        diff_amount = round(change_qty * unit_price, 2)
+
+        cursor.execute('''
+            INSERT INTO stock_transactions 
+            (transaction_date, ingredient_id, change_type, change_quantity, balance_after,
+             reference_type, reference_id, unit_price, operator, remark)
+            VALUES (?, ?, 'adjust', ?, ?, 'adjust', NULL, ?, ?, ?)
+        ''', (
+            date.today().isoformat(),
+            ingredient_id,
+            change_qty,
+            actual_quantity,
+            unit_price,
+            operator,
+            f"盘点调整: {old_stock:.2f}{ingredient['unit']} → {actual_quantity:.2f}{ingredient['unit']} (差异: {change_qty:+.2f}, ¥{diff_amount:+,.2f})" + (f" - {remark}" if remark else "")
+        ))
+
+        txn_id = cursor.lastrowid
+        self.conn.commit()
+        return txn_id
+
+    def batch_adjust_stock(self, adjustments: List[Dict], operator: str = '') -> int:
+        count = 0
+        for adj in adjustments:
+            if self.adjust_stock(
+                adj['ingredient_id'],
+                adj['actual_quantity'],
+                operator,
+                adj.get('remark', '')
+            ):
+                count += 1
+        return count
+
     def get_stock_transactions(self, ingredient_id: int = None, start_date: str = None,
                                end_date: str = None, limit: int = 200):
         cursor = self.conn.cursor()
@@ -904,3 +953,145 @@ class Database:
             ORDER BY sd.sale_date ASC
         ''', (start_date, end_date))
         return [dict(row) for row in cursor.fetchall()]
+
+    def get_group_sales_analysis(self, start_date: str, end_date: str):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT 
+                mg.id as group_id,
+                mg.name as group_name,
+                COUNT(DISTINCT sd.recipe_id) as recipe_count,
+                SUM(sd.quantity) as total_quantity,
+                SUM(sd.revenue) as total_revenue,
+                SUM(sd.cost) as total_cost,
+                (SUM(sd.revenue) - SUM(sd.cost)) as total_profit,
+                CASE WHEN SUM(sd.revenue) > 0 
+                     THEN ROUND((SUM(sd.revenue) - SUM(sd.cost)) / SUM(sd.revenue) * 100, 2)
+                     ELSE 0 END as profit_margin
+            FROM sales_data sd
+            JOIN recipes r ON r.id = sd.recipe_id
+            LEFT JOIN menu_groups mg ON mg.id = r.group_id
+            WHERE sd.sale_date BETWEEN ? AND ?
+            GROUP BY r.group_id, mg.id, mg.name
+            ORDER BY total_revenue DESC
+        ''', (start_date, end_date))
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_ingredient_consumption_analysis(self, start_date: str, end_date: str):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT 
+                i.id as ingredient_id,
+                i.name as ingredient_name,
+                i.category,
+                i.unit,
+                i.cost_price,
+                SUM(CASE WHEN st.change_type = 'sale' THEN ABS(st.change_quantity) ELSE 0 END) as sale_consumption,
+                SUM(CASE WHEN st.change_type = 'waste' THEN ABS(st.change_quantity) ELSE 0 END) as waste_consumption,
+                SUM(CASE WHEN st.change_type = 'purchase' THEN st.change_quantity ELSE 0 END) as purchase_amount,
+                (SUM(CASE WHEN st.change_type = 'sale' THEN ABS(st.change_quantity) ELSE 0 END) * i.cost_price) as sale_cost,
+                (SUM(CASE WHEN st.change_type = 'waste' THEN ABS(st.change_quantity) ELSE 0 END) * i.cost_price) as waste_cost,
+                (SUM(CASE WHEN st.change_type = 'purchase' THEN st.change_quantity ELSE 0 END) * i.cost_price) as purchase_cost
+            FROM stock_transactions st
+            JOIN ingredients i ON i.id = st.ingredient_id
+            WHERE st.transaction_date BETWEEN ? AND ?
+            GROUP BY st.ingredient_id, i.id, i.name, i.category, i.unit, i.cost_price
+            ORDER BY waste_cost DESC, sale_cost DESC
+        ''', (start_date, end_date))
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_category_consumption_analysis(self, start_date: str, end_date: str):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT 
+                i.category,
+                COUNT(DISTINCT i.id) as ingredient_count,
+                SUM(CASE WHEN st.change_type = 'sale' THEN ABS(st.change_quantity) ELSE 0 END) as total_sale_qty,
+                SUM(CASE WHEN st.change_type = 'waste' THEN ABS(st.change_quantity) ELSE 0 END) as total_waste_qty,
+                SUM(CASE WHEN st.change_type = 'purchase' THEN st.change_quantity ELSE 0 END) as total_purchase_qty,
+                SUM(
+                    CASE WHEN st.change_type = 'sale' 
+                         THEN ABS(st.change_quantity) * st.unit_price 
+                         ELSE 0 END
+                ) as total_sale_cost,
+                SUM(
+                    CASE WHEN st.change_type = 'waste' 
+                         THEN ABS(st.change_quantity) * st.unit_price 
+                         ELSE 0 END
+                ) as total_waste_cost,
+                CASE 
+                    WHEN SUM(CASE WHEN st.change_type = 'sale' THEN ABS(st.change_quantity) ELSE 0 END) > 0
+                    THEN ROUND(
+                        SUM(CASE WHEN st.change_type = 'waste' THEN ABS(st.change_quantity) ELSE 0 END) * 100.0
+                        / SUM(CASE WHEN st.change_type = 'sale' THEN ABS(st.change_quantity) ELSE 0 END),
+                        2
+                    )
+                    ELSE 0
+                END as waste_rate
+            FROM stock_transactions st
+            JOIN ingredients i ON i.id = st.ingredient_id
+            WHERE st.transaction_date BETWEEN ? AND ?
+            GROUP BY i.category
+            ORDER BY total_waste_cost DESC
+        ''', (start_date, end_date))
+        return [dict(row) for row in cursor.fetchall()]
+
+    def get_comprehensive_profit_analysis(self, start_date: str, end_date: str):
+        cursor = self.conn.cursor()
+
+        cursor.execute('''
+            SELECT 
+                SUM(revenue) as total_revenue,
+                SUM(cost) as total_cost,
+                SUM(quantity) as total_cups
+            FROM sales_data
+            WHERE sale_date BETWEEN ? AND ?
+        ''', (start_date, end_date))
+        sales_row = cursor.fetchone()
+
+        cursor.execute('''
+            SELECT 
+                SUM(quantity * cost_price) as total_waste_cost,
+                SUM(quantity) as total_waste_qty
+            FROM waste_records w
+            JOIN ingredients i ON i.id = w.ingredient_id
+            WHERE w.record_date BETWEEN ? AND ?
+        ''', (start_date, end_date))
+        waste_row = cursor.fetchone()
+
+        cursor.execute('''
+            SELECT 
+                SUM(total_cost) as total_purchase_cost,
+                SUM(quantity) as total_purchase_qty
+            FROM purchase_records
+            WHERE status = 'confirmed' AND purchase_date BETWEEN ? AND ?
+        ''', (start_date, end_date))
+        purchase_row = cursor.fetchone()
+
+        total_revenue = sales_row['total_revenue'] if sales_row and sales_row['total_revenue'] else 0
+        total_cogs = sales_row['total_cost'] if sales_row and sales_row['total_cost'] else 0
+        total_waste_cost = waste_row['total_waste_cost'] if waste_row and waste_row['total_waste_cost'] else 0
+        total_purchase_cost = purchase_row['total_purchase_cost'] if purchase_row and purchase_row['total_purchase_cost'] else 0
+        total_cups = sales_row['total_cups'] if sales_row and sales_row['total_cups'] else 0
+
+        gross_profit = total_revenue - total_cogs
+        net_profit = gross_profit - total_waste_cost
+        gross_margin = (gross_profit / total_revenue * 100) if total_revenue > 0 else 0
+        net_margin = (net_profit / total_revenue * 100) if total_revenue > 0 else 0
+
+        return {
+            'start_date': start_date,
+            'end_date': end_date,
+            'total_revenue': round(total_revenue, 2),
+            'total_cogs': round(total_cogs, 2),
+            'gross_profit': round(gross_profit, 2),
+            'gross_margin': round(gross_margin, 2),
+            'total_waste_cost': round(total_waste_cost, 2),
+            'total_waste_qty': waste_row['total_waste_qty'] if waste_row and waste_row['total_waste_qty'] else 0,
+            'total_purchase_cost': round(total_purchase_cost, 2),
+            'total_purchase_qty': purchase_row['total_purchase_qty'] if purchase_row and purchase_row['total_purchase_qty'] else 0,
+            'net_profit': round(net_profit, 2),
+            'net_margin': round(net_margin, 2),
+            'total_cups': total_cups,
+            'waste_ratio': round(total_waste_cost / total_cogs * 100, 2) if total_cogs > 0 else 0,
+        }

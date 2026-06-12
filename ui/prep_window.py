@@ -938,17 +938,28 @@ class PrepWindow(QWidget):
             if data['quantity'] <= 0:
                 QMessageBox.warning(self, "提示", "请输入损耗数量")
                 return
-            
-            self.db.add_waste_record(**data)
-            
+
             ingredient = self.db.get_ingredient(data['ingredient_id'])
-            if ingredient:
-                new_stock = max(0, ingredient['stock_quantity'] - data['quantity'])
-                self.db.update_ingredient(data['ingredient_id'], stock_quantity=new_stock)
-            
+            if not ingredient:
+                return
+
+            if data['quantity'] > ingredient['stock_quantity']:
+                reply = QMessageBox.warning(
+                    self, "库存不足",
+                    f"当前库存为 {ingredient['stock_quantity']:.2f} {ingredient['unit']}，\n"
+                    f"损耗数量 {data['quantity']:.2f} {ingredient['unit']} 超过了当前库存。\n\n"
+                    f"是否仍要记录？（库存将扣为负数或0）",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                    QMessageBox.No
+                )
+                if reply != QMessageBox.Yes:
+                    return
+
+            self.db.add_waste_record(**data)
+
             self._load_waste_records()
             self.data_changed.emit()
-            QMessageBox.information(self, "成功", "损耗记录已保存")
+            QMessageBox.information(self, "成功", "损耗记录已保存，库存已自动扣减")
     
     def _load_waste_records(self):
         start_date = self.waste_start.date().toString("yyyy-MM-dd")

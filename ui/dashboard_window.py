@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (
     QPushButton, QLineEdit, QComboBox, QLabel, QDialog, QFormLayout,
     QMessageBox, QHeaderView, QGroupBox, QGridLayout, QFrame,
     QAbstractItemView, QDateEdit, QSpinBox, QCheckBox, QFileDialog,
-    QProgressBar, QScrollArea, QSizePolicy
+    QProgressBar, QScrollArea, QSizePolicy, QTabWidget
 )
 from PySide6.QtCore import Qt, Signal, QDate
 from PySide6.QtGui import QColor, QBrush, QFont, QLinearGradient, QPainter, QPen
@@ -18,8 +18,12 @@ class SalesImportDialog(QDialog):
         super().__init__(parent)
         self.db = Database()
         self.setWindowTitle("导入销售数据")
-        self.setMinimumSize(500, 400)
+        self.setMinimumSize(700, 550)
         self._init_ui()
+        self._csv_data = []
+        self._error_rows = []
+        self._success_count = 0
+        self._has_imported = False
     
     def _init_ui(self):
         layout = QVBoxLayout()
@@ -45,7 +49,8 @@ class SalesImportDialog(QDialog):
             "- 第一行为表头，包含：日期,饮品,杯型,数量,销售额\n"
             "- 日期格式：YYYY-MM-DD\n"
             "- 饮品名称需与系统中配方名称一致\n"
-            "- 杯型：小杯/中杯/大杯"
+            "- 杯型：小杯/中杯/大杯\n"
+            "- 销售额为可选列，留空则按系统定价自动计算"
         )
         format_label.setStyleSheet("color: #666; font-size: 12px;")
         format_layout.addWidget(format_label)
@@ -55,12 +60,38 @@ class SalesImportDialog(QDialog):
         preview_group = QGroupBox("数据预览")
         preview_layout = QVBoxLayout()
         
+        toolbar = QHBoxLayout()
+        self.view_mode_combo = QComboBox()
+        self.view_mode_combo.addItems(["全部数据", "仅失败行", "仅成功行"])
+        self.view_mode_combo.currentIndexChanged.connect(self._refresh_preview)
+        self.view_mode_combo.setEnabled(False)
+        toolbar.addWidget(QLabel("显示:"))
+        toolbar.addWidget(self.view_mode_combo)
+        toolbar.addStretch()
+
+        self.export_errors_btn = QPushButton("导出错误行")
+        self.export_errors_btn.clicked.connect(self._export_errors)
+        self.export_errors_btn.setEnabled(False)
+        toolbar.addWidget(self.export_errors_btn)
+
+        self.retry_errors_btn = QPushButton("重试失败行")
+        self.retry_errors_btn.clicked.connect(self._retry_errors)
+        self.retry_errors_btn.setEnabled(False)
+        toolbar.addWidget(self.retry_errors_btn)
+
+        preview_layout.addLayout(toolbar)
+        
         self.preview_table = QTableWidget()
         self.preview_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.preview_table.setAlternatingRowColors(True)
         preview_layout.addWidget(self.preview_table)
         
         preview_group.setLayout(preview_layout)
         layout.addWidget(preview_group, 1)
+        
+        self.stats_label = QLabel("等待选择文件...")
+        self.stats_label.setStyleSheet("font-weight: bold; color: #1976D2; padding: 4px;")
+        layout.addWidget(self.stats_label)
         
         self.import_btn = QPushButton("开始导入")
         self.import_btn.clicked.connect(self._import_data)
@@ -73,14 +104,12 @@ class SalesImportDialog(QDialog):
         
         btn_layout = QHBoxLayout()
         self.close_btn = QPushButton("关闭")
-        self.close_btn.clicked.connect(self.accept)
+        self.close_btn.clicked.connect(self._on_close)
         btn_layout.addStretch()
         btn_layout.addWidget(self.close_btn)
         layout.addLayout(btn_layout)
         
         self.setLayout(layout)
-        
-        self._csv_data = []
     
     def _browse_file(self):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -101,22 +130,76 @@ class SalesImportDialog(QDialog):
                 return
             
             self._csv_data = rows[1:]
+            self._headers = rows[0]
+            self._error_rows = []
+            self._has_imported = False
             
-            self.preview_table.setColumnCount(len(rows[0]))
-            self.preview_table.setHorizontalHeaderLabels(rows[0])
+            self.preview_table.setColumnCount(len(rows[0]) + 1)
+            headers = rows[0] + ["状态"]
+            self.preview_table.setHorizontalHeaderLabels(headers)
             
-            display_rows = min(10, len(self._csv_data))
+            display_rows = min(50, len(self._csv_data))
             self.preview_table.setRowCount(display_rows)
             
             for i in range(display_rows):
                 for j, cell in enumerate(self._csv_data[i]):
                     self.preview_table.setItem(i, j, QTableWidgetItem(cell))
+                status_item = QTableWidgetItem("待导入")
+                status_item.setForeground(QBrush(QColor("#FF9800")))
+                self.preview_table.setItem(i, len(rows[0]), status_item)
             
             self.preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
             self.import_btn.setEnabled(True)
+            self.stats_label.setText(f"共 {len(self._csv_data)} 条数据待导入")
             
         except Exception as e:
             QMessageBox.critical(self, "错误", f"读取文件失败: {str(e)}")
+    
+    def _refresh_preview(self):
+        if not self._has_imported:
+            return
+
+        mode = self.view_mode_combo.currentText()
+        display_data = []
+
+        if mode == "全部数据":
+            for i, row in enumerate(self._csv_data):
+                is_error = i in [e['row_index'] for e in self._error_rows]
+                error_msg = ""
+                if is_error:
+                    err = next(e for e in self._error_rows if e['row_index'] == i)
+                    error_msg = err['error']
+                display_data.append((row, is_error, error_msg))
+        elif mode == "仅失败行":
+            for e in self._error_rows:
+                display_data.append((e['row_data'], True, e['error']))
+        elif mode == "仅成功行":
+            error_indices = set(e['row_index'] for e in self._error_rows)
+            for i, row in enumerate(self._csv_data):
+                if i not in error_indices:
+                    display_data.append((row, False, ""))
+
+        self.preview_table.setRowCount(len(display_data))
+
+        for i, (row_data, is_error, error_msg) in enumerate(display_data):
+            for j, cell in enumerate(row_data):
+                item = QTableWidgetItem(cell)
+                if is_error:
+                    item.setBackground(QBrush(QColor(255, 235, 235)))
+                self.preview_table.setItem(i, j, item)
+
+            if is_error:
+                status_text = f"失败: {error_msg}"
+                color = QColor("#E53935")
+            else:
+                status_text = "成功"
+                color = QColor("#4CAF50")
+
+            status_item = QTableWidgetItem(status_text)
+            status_item.setForeground(QBrush(color))
+            if is_error:
+                status_item.setBackground(QBrush(QColor(255, 235, 235)))
+            self.preview_table.setItem(i, len(self._headers), status_item)
     
     def _import_data(self):
         if not self._csv_data:
@@ -133,7 +216,7 @@ class SalesImportDialog(QDialog):
         
         success_count = 0
         error_count = 0
-        errors = []
+        self._error_rows = []
         
         for i, row in enumerate(self._csv_data):
             self.progress_bar.setValue(i + 1)
@@ -141,7 +224,11 @@ class SalesImportDialog(QDialog):
             try:
                 if len(row) < 4:
                     error_count += 1
-                    errors.append(f"第{i+2}行: 数据列数不足")
+                    self._error_rows.append({
+                        'row_index': i,
+                        'row_data': row[:],
+                        'error': "数据列数不足"
+                    })
                     continue
                 
                 sale_date = row[0].strip()
@@ -151,18 +238,24 @@ class SalesImportDialog(QDialog):
                 
                 if recipe_name not in recipe_map:
                     error_count += 1
-                    errors.append(f"第{i+2}行: 找不到饮品 '{recipe_name}'")
+                    self._error_rows.append({
+                        'row_index': i,
+                        'row_data': row[:],
+                        'error': f"找不到饮品 '{recipe_name}'"
+                    })
                     continue
                 
                 if cup_name not in cup_map:
                     error_count += 1
-                    errors.append(f"第{i+2}行: 找不到杯型 '{cup_name}'")
+                    self._error_rows.append({
+                        'row_index': i,
+                        'row_data': row[:],
+                        'error': f"找不到杯型 '{cup_name}'"
+                    })
                     continue
                 
                 recipe_id = recipe_map[recipe_name]
                 cup_size_id = cup_map[cup_name]
-                
-                cost = self.db.calculate_recipe_cost(recipe_id, cup_size_id) * quantity
                 
                 revenue = 0
                 if len(row) >= 5 and row[4].strip():
@@ -180,21 +273,97 @@ class SalesImportDialog(QDialog):
                     cup_size_id=cup_size_id,
                     quantity=quantity,
                     revenue=round(revenue, 2),
-                    cost=round(cost, 2),
                 )
                 
                 success_count += 1
                 
             except Exception as e:
                 error_count += 1
-                errors.append(f"第{i+2}行: {str(e)}")
+                self._error_rows.append({
+                    'row_index': i,
+                    'row_data': row[:],
+                    'error': str(e)
+                })
+        
+        self._has_imported = True
+        self._success_count = success_count
+        self.view_mode_combo.setEnabled(True)
+        self.export_errors_btn.setEnabled(len(self._error_rows) > 0)
+        self.retry_errors_btn.setEnabled(len(self._error_rows) > 0)
+        self.import_btn.setEnabled(False)
+
+        self._refresh_preview()
+        
+        total_revenue = 0
+        total_cost = 0
+        self.stats_label.setText(
+            f"导入完成: 成功 {success_count} 条 | 失败 {error_count} 条"
+        )
         
         QMessageBox.information(
             self, "导入完成",
             f"成功导入: {success_count} 条\n"
-            f"失败: {error_count} 条\n"
-            + (f"\n错误详情:\n" + "\n".join(errors[:5]) + ("\n..." if len(errors) > 5 else "") if errors else "")
+            f"失败: {error_count} 条\n\n"
+            f"💡 失败行会保留在列表中，可导出修改后重试\n"
+            f"💡 库存已按配方自动扣减，可在原料库查看流水"
         )
+
+    def _export_errors(self):
+        if not self._error_rows:
+            return
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "导出错误行", "导入错误.csv", "CSV文件 (*.csv)"
+        )
+        if not file_path:
+            return
+
+        try:
+            with open(file_path, 'w', encoding='utf-8-sig', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(self._headers + ["错误原因"])
+                for err in self._error_rows:
+                    writer.writerow(err['row_data'] + [err['error']])
+
+            QMessageBox.information(self, "成功", f"错误行已导出到:\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+
+    def _retry_errors(self):
+        if not self._error_rows:
+            return
+
+        reply = QMessageBox.question(
+            self, "重试确认",
+            f"将重试 {len(self._error_rows)} 条失败数据。是否继续？",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self._csv_data = [e['row_data'] for e in self._error_rows]
+        self._error_rows = []
+        self._has_imported = False
+        self.view_mode_combo.setEnabled(False)
+        self.export_errors_btn.setEnabled(False)
+        self.retry_errors_btn.setEnabled(False)
+        self.import_btn.setEnabled(True)
+
+        self.preview_table.setRowCount(len(self._csv_data))
+        for i, row in enumerate(self._csv_data):
+            for j, cell in enumerate(row):
+                self.preview_table.setItem(i, j, QTableWidgetItem(cell))
+            status_item = QTableWidgetItem("待重试")
+            status_item.setForeground(QBrush(QColor("#FF9800")))
+            self.preview_table.setItem(i, len(self._headers), status_item)
+
+        self.stats_label.setText(f"共 {len(self._csv_data)} 条数据待重试")
+
+    def _on_close(self):
+        if self._success_count > 0:
+            self.accept()
+        else:
+            self.reject()
 
 
 class SalesTrendDialog(QDialog):
@@ -601,6 +770,104 @@ class DashboardWindow(QWidget):
         analysis_group.setLayout(analysis_layout)
         content_layout.addWidget(analysis_group)
 
+        profit_group = QGroupBox("💰 综合毛利分析（销售+损耗+采购）")
+        profit_layout = QVBoxLayout()
+
+        profit_toolbar = QHBoxLayout()
+        profit_toolbar.addWidget(QLabel("分析时段:"))
+        self.profit_start = QDateEdit()
+        self.profit_start.setDate(QDate.currentDate().addDays(-30))
+        self.profit_start.setCalendarPopup(True)
+        self.profit_start.dateChanged.connect(self._refresh_profit_analysis)
+        profit_toolbar.addWidget(self.profit_start)
+        profit_toolbar.addWidget(QLabel("至"))
+        self.profit_end = QDateEdit()
+        self.profit_end.setDate(QDate.currentDate())
+        self.profit_end.setCalendarPopup(True)
+        self.profit_end.dateChanged.connect(self._refresh_profit_analysis)
+        profit_toolbar.addWidget(self.profit_end)
+        profit_toolbar.addStretch()
+        profit_layout.addLayout(profit_toolbar)
+
+        profit_cards_layout = QHBoxLayout()
+        self.card_revenue = StatCard("总销售额", "¥0", "销售杯数: 0", "#1976D2")
+        self.card_cogs = StatCard("原料成本", "¥0", "成本率: 0%", "#FF9800")
+        self.card_gross_profit = StatCard("销售毛利", "¥0", "毛利率: 0%", "#4CAF50")
+        self.card_waste = StatCard("损耗成本", "¥0", "损耗率: 0%", "#E53935")
+        self.card_net_profit = StatCard("净毛利", "¥0", "净毛利率: 0%", "#2196F3")
+
+        profit_cards_layout.addWidget(self.card_revenue, 1)
+        profit_cards_layout.addWidget(self.card_cogs, 1)
+        profit_cards_layout.addWidget(self.card_gross_profit, 1)
+        profit_cards_layout.addWidget(self.card_waste, 1)
+        profit_cards_layout.addWidget(self.card_net_profit, 1)
+        profit_layout.addLayout(profit_cards_layout)
+
+        analysis_tabs = QTabWidget()
+
+        group_tab = QWidget()
+        group_layout = QVBoxLayout()
+        self.group_analysis_table = QTableWidget()
+        self.group_analysis_table.setColumnCount(7)
+        self.group_analysis_table.setHorizontalHeaderLabels([
+            "菜单分组", "饮品数", "销量(杯)", "销售额(元)", "成本(元)", "毛利(元)", "毛利率(%)"
+        ])
+        self.group_analysis_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.group_analysis_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.group_analysis_table.setAlternatingRowColors(True)
+        group_layout.addWidget(self.group_analysis_table)
+        group_tab.setLayout(group_layout)
+        analysis_tabs.addTab(group_tab, "按菜单分组")
+
+        category_tab = QWidget()
+        category_layout = QVBoxLayout()
+        self.category_analysis_table = QTableWidget()
+        self.category_analysis_table.setColumnCount(7)
+        self.category_analysis_table.setHorizontalHeaderLabels([
+            "原料分类", "原料数", "销售消耗(元)", "损耗金额(元)", "损耗率(%)", "采购金额(元)", "压力评级"
+        ])
+        self.category_analysis_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.category_analysis_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.category_analysis_table.setAlternatingRowColors(True)
+        category_layout.addWidget(self.category_analysis_table)
+        category_tab.setLayout(category_layout)
+        analysis_tabs.addTab(category_tab, "按原料分类")
+
+        ingredient_tab = QWidget()
+        ing_layout = QVBoxLayout()
+
+        ing_toolbar = QHBoxLayout()
+        ing_toolbar.addWidget(QLabel("排序:"))
+        self.ingredient_sort_combo = QComboBox()
+        self.ingredient_sort_combo.addItems(["按损耗金额", "按销售消耗", "按采购金额"])
+        self.ingredient_sort_combo.currentIndexChanged.connect(self._refresh_profit_analysis)
+        ing_toolbar.addWidget(self.ingredient_sort_combo)
+        ing_toolbar.addStretch()
+        ing_layout.addLayout(ing_toolbar)
+
+        self.ingredient_analysis_table = QTableWidget()
+        self.ingredient_analysis_table.setColumnCount(8)
+        self.ingredient_analysis_table.setHorizontalHeaderLabels([
+            "原料名称", "分类", "销售消耗", "损耗数量", "损耗金额", "采购数量", "采购金额", "影响评级"
+        ])
+        self.ingredient_analysis_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.ingredient_analysis_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.ingredient_analysis_table.setAlternatingRowColors(True)
+        ing_layout.addWidget(self.ingredient_analysis_table, 1)
+        ingredient_tab.setLayout(ing_layout)
+        analysis_tabs.addTab(ingredient_tab, "原料明细")
+
+        profit_layout.addWidget(analysis_tabs, 1)
+
+        profit_tip = QLabel(
+            "💡 综合毛利 = 销售毛利 - 损耗成本；损耗率高的分类需重点关注制作规范和库存管理"
+        )
+        profit_tip.setStyleSheet("color: #666; font-size: 11px; padding: 4px;")
+        profit_layout.addWidget(profit_tip)
+
+        profit_group.setLayout(profit_layout)
+        content_layout.addWidget(profit_group)
+
         bottom_row = QHBoxLayout()
         
         stock_group = QGroupBox("库存压力")
@@ -669,6 +936,7 @@ class DashboardWindow(QWidget):
         self._refresh_sales_trend()
         self._refresh_sales_compare()
         self._refresh_sales_analysis()
+        self._refresh_profit_analysis()
         self._refresh_stock_status()
         self._refresh_price_suggestions()
     
@@ -1085,6 +1353,121 @@ class DashboardWindow(QWidget):
         recipe_id, cup_size_id, recipe_name, cup_size_name = data
         dlg = SalesTrendDialog(recipe_id, cup_size_id, recipe_name, cup_size_name, 14, self)
         dlg.exec()
+
+    def _refresh_profit_analysis(self):
+        start_date = self.profit_start.date().toPython().isoformat()
+        end_date = self.profit_end.date().toPython().isoformat()
+
+        summary = self.db.get_comprehensive_profit_analysis(start_date, end_date)
+
+        self.card_revenue.set_value(f"¥{summary['total_revenue']:,.2f}")
+        self.card_revenue.set_subtitle(f"销售杯数: {summary['total_cups']:,}")
+
+        cost_rate = (summary['total_cogs'] / summary['total_revenue'] * 100) if summary['total_revenue'] > 0 else 0
+        self.card_cogs.set_value(f"¥{summary['total_cogs']:,.2f}")
+        self.card_cogs.set_subtitle(f"成本率: {cost_rate:.1f}%")
+
+        self.card_gross_profit.set_value(f"¥{summary['gross_profit']:,.2f}")
+        self.card_gross_profit.set_subtitle(f"毛利率: {summary['gross_margin']:.1f}%")
+
+        self.card_waste.set_value(f"¥{summary['total_waste_cost']:,.2f}")
+        self.card_waste.set_subtitle(f"损耗率: {summary['waste_ratio']:.1f}%")
+
+        self.card_net_profit.set_value(f"¥{summary['net_profit']:,.2f}")
+        self.card_net_profit.set_subtitle(f"净毛利率: {summary['net_margin']:.1f}%")
+
+        group_data = self.db.get_group_sales_analysis(start_date, end_date)
+        self.group_analysis_table.setRowCount(len(group_data))
+        for row, item in enumerate(group_data):
+            group_name = item['group_name'] or "未分组"
+            bg_color = QColor(250, 250, 250)
+
+            if item['profit_margin'] < 40:
+                bg_color = QColor(255, 245, 235)
+            if item['profit_margin'] < 20:
+                bg_color = QColor(255, 235, 235)
+
+            self.group_analysis_table.setItem(row, 0, QTableWidgetItem(group_name))
+            self.group_analysis_table.setItem(row, 1, QTableWidgetItem(str(item['recipe_count'] or 0)))
+            self.group_analysis_table.setItem(row, 2, QTableWidgetItem(f"{item['total_quantity']:,}"))
+            self.group_analysis_table.setItem(row, 3, QTableWidgetItem(f"¥{item['total_revenue']:,.2f}"))
+            self.group_analysis_table.setItem(row, 4, QTableWidgetItem(f"¥{item['total_cost']:,.2f}"))
+            self.group_analysis_table.setItem(row, 5, QTableWidgetItem(f"¥{item['total_profit']:,.2f}"))
+            self.group_analysis_table.setItem(row, 6, QTableWidgetItem(f"{item['profit_margin']:.1f}%"))
+
+            for col in range(7):
+                cell = self.group_analysis_table.item(row, col)
+                if cell:
+                    cell.setBackground(bg_color)
+
+        category_data = self.db.get_category_consumption_analysis(start_date, end_date)
+        self.category_analysis_table.setRowCount(len(category_data))
+        for row, item in enumerate(category_data):
+            waste_rate = item['waste_rate']
+            if waste_rate >= 10:
+                rating = "🔴 高压力"
+                bg_color = QColor(255, 235, 235)
+            elif waste_rate >= 5:
+                rating = "🟡 中压力"
+                bg_color = QColor(255, 248, 230)
+            else:
+                rating = "🟢 正常"
+                bg_color = QColor(245, 250, 245)
+
+            self.category_analysis_table.setItem(row, 0, QTableWidgetItem(item['category']))
+            self.category_analysis_table.setItem(row, 1, QTableWidgetItem(str(item['ingredient_count'])))
+            self.category_analysis_table.setItem(row, 2, QTableWidgetItem(f"¥{item['total_sale_cost']:,.2f}"))
+            self.category_analysis_table.setItem(row, 3, QTableWidgetItem(f"¥{item['total_waste_cost']:,.2f}"))
+            self.category_analysis_table.setItem(row, 4, QTableWidgetItem(f"{item['waste_rate']:.1f}%"))
+            self.category_analysis_table.setItem(row, 5, QTableWidgetItem(f"¥{item['total_purchase_qty']:,.0f}"))
+            self.category_analysis_table.setItem(row, 6, QTableWidgetItem(rating))
+
+            for col in range(7):
+                cell = self.category_analysis_table.item(row, col)
+                if cell:
+                    cell.setBackground(bg_color)
+
+        ingredient_data = self.db.get_ingredient_consumption_analysis(start_date, end_date)
+
+        sort_by = self.ingredient_sort_combo.currentText()
+        if sort_by == "按销售消耗":
+            ingredient_data.sort(key=lambda x: x['sale_cost'], reverse=True)
+        elif sort_by == "按采购金额":
+            ingredient_data.sort(key=lambda x: x['purchase_cost'], reverse=True)
+
+        self.ingredient_analysis_table.setRowCount(len(ingredient_data))
+        for row, item in enumerate(ingredient_data):
+            waste_ratio = (item['waste_cost'] / item['sale_cost'] * 100) if item['sale_cost'] > 0 else 0
+
+            if waste_ratio >= 15 or item['waste_cost'] > 100:
+                rating = "🔴 高影响"
+                bg_color = QColor(255, 235, 235)
+            elif waste_ratio >= 8 or item['waste_cost'] > 50:
+                rating = "🟡 中影响"
+                bg_color = QColor(255, 248, 230)
+            else:
+                rating = "🟢 低影响"
+                bg_color = QColor(245, 250, 245)
+
+            self.ingredient_analysis_table.setItem(row, 0, QTableWidgetItem(item['ingredient_name']))
+            self.ingredient_analysis_table.setItem(row, 1, QTableWidgetItem(item['category']))
+            self.ingredient_analysis_table.setItem(row, 2, QTableWidgetItem(
+                f"{item['sale_consumption']:.2f}{item['unit']} (¥{item['sale_cost']:,.2f})"
+            ))
+            self.ingredient_analysis_table.setItem(row, 3, QTableWidgetItem(
+                f"{item['waste_consumption']:.2f}{item['unit']}"
+            ))
+            self.ingredient_analysis_table.setItem(row, 4, QTableWidgetItem(f"¥{item['waste_cost']:,.2f}"))
+            self.ingredient_analysis_table.setItem(row, 5, QTableWidgetItem(
+                f"{item['purchase_amount']:.2f}{item['unit']}"
+            ))
+            self.ingredient_analysis_table.setItem(row, 6, QTableWidgetItem(f"¥{item['purchase_cost']:,.2f}"))
+            self.ingredient_analysis_table.setItem(row, 7, QTableWidgetItem(rating))
+
+            for col in range(8):
+                cell = self.ingredient_analysis_table.item(row, col)
+                if cell:
+                    cell.setBackground(bg_color)
 
     def _import_sales_data(self):
         dialog = SalesImportDialog(self)
