@@ -1,0 +1,748 @@
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
+    QPushButton, QLineEdit, QComboBox, QLabel, QDialog, QFormLayout,
+    QDoubleSpinBox, QMessageBox, QHeaderView, QGroupBox, QTabWidget,
+    QAbstractItemView, QDateEdit, QSpinBox, QCheckBox, QFileDialog,
+    QTextEdit, QListWidget, QListWidgetItem, QInputDialog, QProgressBar
+)
+from PySide6.QtCore import Qt, Signal, QDate
+from PySide6.QtGui import QColor, QBrush, QFont, QTextDocument, QPainter
+from PySide6.QtPrintSupport import QPrinter, QPrintDialog
+from db.database import Database
+from datetime import date, timedelta
+
+
+class WasteRecordDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.db = Database()
+        self.setWindowTitle("记录损耗")
+        self.setMinimumWidth(400)
+        self._init_ui()
+    
+    def _init_ui(self):
+        layout = QFormLayout()
+        
+        self.date_edit = QDateEdit()
+        self.date_edit.setDate(QDate.currentDate())
+        self.date_edit.setCalendarPopup(True)
+        layout.addRow("日期:", self.date_edit)
+        
+        self.ingredient_combo = QComboBox()
+        ingredients = self.db.get_all_ingredients()
+        for ing in ingredients:
+            self.ingredient_combo.addItem(
+                f"{ing['name']} (库存: {ing['stock_quantity']:.2f} {ing['unit']})",
+                ing['id']
+            )
+        layout.addRow("原料:", self.ingredient_combo)
+        
+        self.quantity_spin = QDoubleSpinBox()
+        self.quantity_spin.setRange(0, 10000)
+        self.quantity_spin.setDecimals(2)
+        self.quantity_spin.setSingleStep(1)
+        layout.addRow("损耗数量:", self.quantity_spin)
+        
+        self.reason_combo = QComboBox()
+        self.reason_combo.addItems([
+            "过期报废", "制作失误", "质量问题", "盘点差异", "其他"
+        ])
+        self.reason_combo.setEditable(True)
+        layout.addRow("损耗原因:", self.reason_combo)
+        
+        self.remark_edit = QTextEdit()
+        self.remark_edit.setMaximumHeight(60)
+        layout.addRow("备注:", self.remark_edit)
+        
+        btn_layout = QHBoxLayout()
+        self.ok_btn = QPushButton("确定")
+        self.cancel_btn = QPushButton("取消")
+        btn_layout.addStretch()
+        btn_layout.addWidget(self.ok_btn)
+        btn_layout.addWidget(self.cancel_btn)
+        
+        main_layout = QVBoxLayout()
+        main_layout.addLayout(layout)
+        main_layout.addLayout(btn_layout)
+        self.setLayout(main_layout)
+        
+        self.ok_btn.clicked.connect(self.accept)
+        self.cancel_btn.clicked.connect(self.reject)
+    
+    def get_data(self):
+        return {
+            'record_date': self.date_edit.date().toString("yyyy-MM-dd"),
+            'ingredient_id': self.ingredient_combo.currentData(),
+            'quantity': self.quantity_spin.value(),
+            'reason': self.reason_combo.currentText().strip(),
+            'remark': self.remark_edit.toPlainText().strip(),
+        }
+
+
+class LabelPrintDialog(QDialog):
+    def __init__(self, parent=None, prep_items=None):
+        super().__init__(parent)
+        self.prep_items = prep_items or []
+        self.setWindowTitle("标签打印")
+        self.setMinimumSize(600, 500)
+        self._init_ui()
+        self._generate_labels()
+    
+    def _init_ui(self):
+        layout = QVBoxLayout()
+        
+        settings_layout = QHBoxLayout()
+        
+        self.label_type_combo = QComboBox()
+        self.label_type_combo.addItems(["备料标签", "饮品标签", "原料标签"])
+        self.label_type_combo.currentIndexChanged.connect(self._generate_labels)
+        settings_layout.addWidget(QLabel("标签类型:"))
+        settings_layout.addWidget(self.label_type_combo)
+        
+        self.columns_spin = QSpinBox()
+        self.columns_spin.setRange(1, 5)
+        self.columns_spin.setValue(2)
+        self.columns_spin.valueChanged.connect(self._generate_labels)
+        settings_layout.addWidget(QLabel("列数:"))
+        settings_layout.addWidget(self.columns_spin)
+        
+        settings_layout.addStretch()
+        
+        self.print_btn = QPushButton("打印...")
+        self.print_btn.clicked.connect(self._print)
+        settings_layout.addWidget(self.print_btn)
+        
+        layout.addLayout(settings_layout)
+        
+        self.preview_text = QTextEdit()
+        self.preview_text.setReadOnly(True)
+        layout.addWidget(self.preview_text, 1)
+        
+        btn_layout = QHBoxLayout()
+        self.close_btn = QPushButton("关闭")
+        self.close_btn.clicked.connect(self.accept)
+        btn_layout.addStretch()
+        btn_layout.addWidget(self.close_btn)
+        layout.addLayout(btn_layout)
+        
+        self.setLayout(layout)
+    
+    def _generate_labels(self):
+        label_type = self.label_type_combo.currentText()
+        columns = self.columns_spin.value()
+        
+        html = "<html><body style='font-family: Arial, sans-serif; font-size: 12px;'>"
+        html += "<table width='100%' cellpadding='10' cellspacing='5'>"
+        
+        items = self.prep_items if self.prep_items else []
+        
+        for i in range(0, len(items), columns):
+            html += "<tr>"
+            for j in range(columns):
+                if i + j < len(items):
+                    item = items[i + j]
+                    if label_type == "备料标签":
+                        html += f"""
+                        <td style="border: 1px solid #333; border-radius: 5px; width: {100/columns}%;">
+                            <div style="font-weight: bold; font-size: 14px; text-align: center; margin-bottom: 5px;">
+                                {item['name']}
+                            </div>
+                            <div style="font-size: 11px; color: #666;">
+                                备料量: {item.get('quantity', 0):.2f} {item.get('unit', '')}
+                            </div>
+                            <div style="font-size: 11px; color: #666;">
+                                日期: {date.today().isoformat()}
+                            </div>
+                            <div style="border-top: 1px dashed #999; margin-top: 5px; padding-top: 5px; font-size: 10px; color: #999; text-align: center;">
+                                咖啡馆出品
+                            </div>
+                        </td>
+                        """
+                    elif label_type == "饮品标签":
+                        html += f"""
+                        <td style="border: 1px solid #333; border-radius: 5px; width: {100/columns}%;">
+                            <div style="font-weight: bold; font-size: 16px; text-align: center;">
+                                {item['name']}
+                            </div>
+                            <div style="font-size: 12px; text-align: center; color: #c62828; margin-top: 3px;">
+                                ¥{item.get('price', 0):.2f}
+                            </div>
+                            <div style="font-size: 10px; color: #666; text-align: center; margin-top: 5px;">
+                                {item.get('cup_size', '')}
+                            </div>
+                        </td>
+                        """
+                    else:
+                        html += f"""
+                        <td style="border: 1px solid #333; border-radius: 5px; width: {100/columns}%;">
+                            <div style="font-weight: bold; font-size: 14px; text-align: center;">
+                                {item['name']}
+                            </div>
+                            <div style="font-size: 11px; color: #666;">
+                                规格: {item.get('spec', '-')}
+                            </div>
+                            <div style="font-size: 11px; color: #666;">
+                                单价: ¥{item.get('cost', 0):.2f}
+                            </div>
+                            <div style="font-size: 11px; color: #666;">
+                                库存: {item.get('stock', 0):.2f} {item.get('unit', '')}
+                            </div>
+                        </td>
+                        """
+                else:
+                    html += "<td></td>"
+            html += "</tr>"
+        
+        html += "</table></body></html>"
+        self.preview_text.setHtml(html)
+    
+    def _print(self):
+        printer = QPrinter(QPrinter.HighResolution)
+        dialog = QPrintDialog(printer, self)
+        if dialog.exec() == QPrintDialog.Accepted:
+            doc = QTextDocument()
+            doc.setHtml(self.preview_text.toHtml())
+            doc.print_(printer)
+
+
+class PrepWindow(QWidget):
+    data_changed = Signal()
+    
+    def __init__(self):
+        super().__init__()
+        self.db = Database()
+        self._init_ui()
+        self._load_data()
+    
+    def _init_ui(self):
+        main_layout = QVBoxLayout()
+        
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._create_forecast_tab(), "销量预测")
+        self.tabs.addTab(self._create_prep_tab(), "备料清单")
+        self.tabs.addTab(self._create_purchase_tab(), "采购清单")
+        self.tabs.addTab(self._create_waste_tab(), "损耗记录")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        
+        main_layout.addWidget(self.tabs)
+        self.setLayout(main_layout)
+    
+    def _create_forecast_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout()
+        
+        top_layout = QHBoxLayout()
+        
+        self.forecast_date = QDateEdit()
+        self.forecast_date.setDate(QDate.currentDate())
+        self.forecast_date.setCalendarPopup(True)
+        self.forecast_date.dateChanged.connect(self._load_forecast)
+        top_layout.addWidget(QLabel("预测日期:"))
+        top_layout.addWidget(self.forecast_date)
+        
+        self.forecast_group = QComboBox()
+        self.forecast_group.currentIndexChanged.connect(self._filter_forecast_recipes)
+        top_layout.addWidget(QLabel("分组:"))
+        top_layout.addWidget(self.forecast_group)
+        
+        top_layout.addStretch()
+        
+        self.copy_prev_btn = QPushButton("复制昨日")
+        self.copy_prev_btn.clicked.connect(self._copy_previous_day)
+        top_layout.addWidget(self.copy_prev_btn)
+        
+        self.save_forecast_btn = QPushButton("保存预测")
+        self.save_forecast_btn.clicked.connect(self._save_forecast)
+        top_layout.addWidget(self.save_forecast_btn)
+        
+        layout.addLayout(top_layout)
+        
+        self.forecast_table = QTableWidget()
+        self.forecast_table.setColumnCount(6)
+        self.forecast_table.setHorizontalHeaderLabels([
+            "ID", "饮品名称", "分组", "小杯", "中杯", "大杯"
+        ])
+        self.forecast_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.forecast_table.setColumnHidden(0, True)
+        self.forecast_table.setAlternatingRowColors(True)
+        layout.addWidget(self.forecast_table, 1)
+        
+        summary_layout = QHBoxLayout()
+        self.forecast_summary = QLabel("总计: 0 杯")
+        summary_layout.addWidget(self.forecast_summary)
+        summary_layout.addStretch()
+        layout.addLayout(summary_layout)
+        
+        widget.setLayout(layout)
+        return widget
+    
+    def _create_prep_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout()
+        
+        top_layout = QHBoxLayout()
+        
+        self.prep_date = QDateEdit()
+        self.prep_date.setDate(QDate.currentDate())
+        self.prep_date.setCalendarPopup(True)
+        self.prep_date.dateChanged.connect(self._calculate_prep)
+        top_layout.addWidget(QLabel("备料日期:"))
+        top_layout.addWidget(self.prep_date)
+        
+        top_layout.addStretch()
+        
+        self.print_label_btn = QPushButton("打印备料标签")
+        self.print_label_btn.clicked.connect(self._print_prep_labels)
+        top_layout.addWidget(self.print_label_btn)
+        
+        self.export_prep_btn = QPushButton("导出清单")
+        self.export_prep_btn.clicked.connect(self._export_prep_list)
+        top_layout.addWidget(self.export_prep_btn)
+        
+        layout.addLayout(top_layout)
+        
+        self.prep_table = QTableWidget()
+        self.prep_table.setColumnCount(6)
+        self.prep_table.setHorizontalHeaderLabels([
+            "原料名称", "分类", "单位", "所需数量", "当前库存", "缺口"
+        ])
+        self.prep_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.prep_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.prep_table.setAlternatingRowColors(True)
+        layout.addWidget(self.prep_table, 1)
+        
+        summary_layout = QHBoxLayout()
+        self.prep_summary = QLabel("共 0 种原料需备料")
+        summary_layout.addWidget(self.prep_summary)
+        summary_layout.addStretch()
+        layout.addLayout(summary_layout)
+        
+        widget.setLayout(layout)
+        return widget
+    
+    def _create_purchase_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout()
+        
+        top_layout = QHBoxLayout()
+        
+        self.purchase_date = QDateEdit()
+        self.purchase_date.setDate(QDate.currentDate())
+        self.purchase_date.setCalendarPopup(True)
+        top_layout.addWidget(QLabel("日期:"))
+        top_layout.addWidget(self.purchase_date)
+        
+        self.days_spin = QSpinBox()
+        self.days_spin.setRange(1, 30)
+        self.days_spin.setValue(3)
+        self.days_spin.setSuffix(" 天")
+        top_layout.addWidget(QLabel("采购天数:"))
+        top_layout.addWidget(self.days_spin)
+        
+        top_layout.addStretch()
+        
+        self.calc_purchase_btn = QPushButton("计算采购量")
+        self.calc_purchase_btn.clicked.connect(self._calculate_purchase)
+        top_layout.addWidget(self.calc_purchase_btn)
+        
+        self.export_purchase_btn = QPushButton("导出采购单")
+        self.export_purchase_btn.clicked.connect(self._export_purchase_list)
+        top_layout.addWidget(self.export_purchase_btn)
+        
+        layout.addLayout(top_layout)
+        
+        self.purchase_table = QTableWidget()
+        self.purchase_table.setColumnCount(7)
+        self.purchase_table.setHorizontalHeaderLabels([
+            "原料名称", "分类", "单位", "当前库存", "预计用量", "需采购量", "预估金额"
+        ])
+        self.purchase_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.purchase_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.purchase_table.setAlternatingRowColors(True)
+        layout.addWidget(self.purchase_table, 1)
+        
+        summary_layout = QHBoxLayout()
+        self.purchase_summary = QLabel("预计采购总额: ¥0.00")
+        self.purchase_summary.setStyleSheet("font-weight: bold; font-size: 14px;")
+        summary_layout.addWidget(self.purchase_summary)
+        summary_layout.addStretch()
+        layout.addLayout(summary_layout)
+        
+        widget.setLayout(layout)
+        return widget
+    
+    def _create_waste_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout()
+        
+        top_layout = QHBoxLayout()
+        
+        self.waste_start = QDateEdit()
+        self.waste_start.setDate(QDate.currentDate().addDays(-30))
+        self.waste_start.setCalendarPopup(True)
+        top_layout.addWidget(QLabel("开始日期:"))
+        top_layout.addWidget(self.waste_start)
+        
+        self.waste_end = QDateEdit()
+        self.waste_end.setDate(QDate.currentDate())
+        self.waste_end.setCalendarPopup(True)
+        top_layout.addWidget(QLabel("结束日期:"))
+        top_layout.addWidget(self.waste_end)
+        
+        top_layout.addStretch()
+        
+        self.add_waste_btn = QPushButton("记录损耗")
+        self.add_waste_btn.clicked.connect(self._add_waste_record)
+        top_layout.addWidget(self.add_waste_btn)
+        
+        self.refresh_waste_btn = QPushButton("刷新")
+        self.refresh_waste_btn.clicked.connect(self._load_waste_records)
+        top_layout.addWidget(self.refresh_waste_btn)
+        
+        layout.addLayout(top_layout)
+        
+        self.waste_table = QTableWidget()
+        self.waste_table.setColumnCount(6)
+        self.waste_table.setHorizontalHeaderLabels([
+            "日期", "原料名称", "数量", "单位", "原因", "备注"
+        ])
+        self.waste_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.waste_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.waste_table.setAlternatingRowColors(True)
+        layout.addWidget(self.waste_table, 1)
+        
+        summary_layout = QHBoxLayout()
+        self.waste_summary = QLabel("共 0 条损耗记录")
+        summary_layout.addWidget(self.waste_summary)
+        summary_layout.addStretch()
+        layout.addLayout(summary_layout)
+        
+        widget.setLayout(layout)
+        return widget
+    
+    def _load_data(self):
+        self._load_groups()
+        self._load_forecast()
+        self._load_waste_records()
+    
+    def _load_groups(self):
+        groups = self.db.get_menu_groups()
+        self.forecast_group.clear()
+        self.forecast_group.addItem("全部", None)
+        for g in groups:
+            self.forecast_group.addItem(g['name'], g['id'])
+    
+    def _load_forecast(self):
+        recipes = self.db.get_all_recipes()
+        cup_sizes = self.db.get_cup_sizes()
+        forecast_date = self.forecast_date.date().toString("yyyy-MM-dd")
+        
+        group_id = self.forecast_group.currentData()
+        if group_id is not None:
+            recipes = [r for r in recipes if r['group_id'] == group_id]
+        
+        self.forecast_table.setRowCount(len(recipes))
+        forecasts = self.db.get_sales_forecast(forecast_date)
+        
+        forecast_map = {}
+        for f in forecasts:
+            key = (f['recipe_id'], f['cup_size_id'])
+            forecast_map[key] = f['quantity']
+        
+        for row, recipe in enumerate(recipes):
+            self.forecast_table.setItem(row, 0, QTableWidgetItem(str(recipe['id'])))
+            self.forecast_table.setItem(row, 1, QTableWidgetItem(recipe['name']))
+            self.forecast_table.setItem(row, 2, QTableWidgetItem(recipe.get('group_name') or '未分组'))
+            
+            for col, cup in enumerate(cup_sizes):
+                qty = forecast_map.get((recipe['id'], cup['id']), 0)
+                spin = QSpinBox()
+                spin.setRange(0, 10000)
+                spin.setValue(qty)
+                spin.valueChanged.connect(self._update_forecast_summary)
+                self.forecast_table.setCellWidget(row, 3 + col, spin)
+        
+        self._update_forecast_summary()
+    
+    def _filter_forecast_recipes(self):
+        self._load_forecast()
+    
+    def _update_forecast_summary(self):
+        total = 0
+        for row in range(self.forecast_table.rowCount()):
+            for col in range(3, 6):
+                widget = self.forecast_table.cellWidget(row, col)
+                if widget and hasattr(widget, 'value'):
+                    total += widget.value()
+        self.forecast_summary.setText(f"总计: {total} 杯")
+    
+    def _save_forecast(self):
+        forecast_date = self.forecast_date.date().toString("yyyy-MM-dd")
+        cup_sizes = self.db.get_cup_sizes()
+        
+        for row in range(self.forecast_table.rowCount()):
+            recipe_id = int(self.forecast_table.item(row, 0).text())
+            for col, cup in enumerate(cup_sizes):
+                widget = self.forecast_table.cellWidget(row, 3 + col)
+                if widget and hasattr(widget, 'value'):
+                    qty = widget.value()
+                    self.db.set_sales_forecast(forecast_date, recipe_id, cup['id'], qty)
+        
+        QMessageBox.information(self, "成功", "销量预测已保存")
+        self._calculate_prep()
+    
+    def _copy_previous_day(self):
+        prev_date = self.forecast_date.date().addDays(-1).toString("yyyy-MM-dd")
+        forecasts = self.db.get_sales_forecast(prev_date)
+        
+        if not forecasts:
+            QMessageBox.information(self, "提示", "前一天没有销量预测数据")
+            return
+        
+        for f in forecasts:
+            for row in range(self.forecast_table.rowCount()):
+                recipe_id = int(self.forecast_table.item(row, 0).text())
+                if recipe_id == f['recipe_id']:
+                    cup_sizes = self.db.get_cup_sizes()
+                    for col, cup in enumerate(cup_sizes):
+                        if cup['id'] == f['cup_size_id']:
+                            widget = self.forecast_table.cellWidget(row, 3 + col)
+                            if widget and hasattr(widget, 'setValue'):
+                                widget.setValue(f['quantity'])
+                    break
+        
+        self._update_forecast_summary()
+    
+    def _calculate_prep(self):
+        forecast_date = self.prep_date.date().toString("yyyy-MM-dd")
+        forecasts = self.db.get_sales_forecast(forecast_date)
+        
+        ingredient_needs = {}
+        
+        for f in forecasts:
+            if f['quantity'] <= 0:
+                continue
+            
+            recipe_ings = self.db.get_recipe_ingredients(f['recipe_id'])
+            cup_size = self.db.get_cup_size(f['cup_size_id'])
+            if not cup_size:
+                continue
+            
+            multiplier = cup_size['multiplier']
+            
+            for ing in recipe_ings:
+                ing_id = ing['ingredient_id']
+                qty_needed = ing['base_quantity'] * multiplier * f['quantity']
+                
+                if ing_id not in ingredient_needs:
+                    ingredient_needs[ing_id] = {
+                        'name': ing['ingredient_name'],
+                        'category': ing['ingredient_category'],
+                        'unit': ing['ingredient_unit'],
+                        'needed': 0,
+                        'stock': 0,
+                        'ingredient_id': ing_id,
+                    }
+                
+                ingredient_needs[ing_id]['needed'] += qty_needed
+        
+        ingredients = self.db.get_all_ingredients()
+        for ing in ingredients:
+            if ing['id'] in ingredient_needs:
+                ingredient_needs[ing['id']]['stock'] = ing['stock_quantity']
+        
+        items = sorted(ingredient_needs.values(), key=lambda x: (x['category'], x['name']))
+        
+        self.prep_table.setRowCount(len(items))
+        need_purchase_count = 0
+        
+        for row, item in enumerate(items):
+            self.prep_table.setItem(row, 0, QTableWidgetItem(item['name']))
+            self.prep_table.setItem(row, 1, QTableWidgetItem(item['category']))
+            self.prep_table.setItem(row, 2, QTableWidgetItem(item['unit']))
+            self.prep_table.setItem(row, 3, QTableWidgetItem(f"{item['needed']:.2f}"))
+            self.prep_table.setItem(row, 4, QTableWidgetItem(f"{item['stock']:.2f}"))
+            
+            gap = item['needed'] - item['stock']
+            gap_item = QTableWidgetItem(f"{gap:.2f}" if gap > 0 else "充足")
+            if gap > 0:
+                gap_item.setForeground(QBrush(QColor(200, 50, 50)))
+                gap_item.setBackground(QBrush(QColor(255, 240, 240)))
+                need_purchase_count += 1
+            else:
+                gap_item.setForeground(QBrush(QColor(50, 150, 50)))
+            self.prep_table.setItem(row, 5, gap_item)
+        
+        self.prep_summary.setText(f"共 {len(items)} 种原料需备料，{need_purchase_count} 种需采购")
+    
+    def _calculate_purchase(self):
+        start_date = self.purchase_date.date()
+        days = self.days_spin.value()
+        
+        ingredient_needs = {}
+        
+        for i in range(days):
+            forecast_date = start_date.addDays(i).toString("yyyy-MM-dd")
+            forecasts = self.db.get_sales_forecast(forecast_date)
+            
+            for f in forecasts:
+                if f['quantity'] <= 0:
+                    continue
+                
+                recipe_ings = self.db.get_recipe_ingredients(f['recipe_id'])
+                cup_size = self.db.get_cup_size(f['cup_size_id'])
+                if not cup_size:
+                    continue
+                
+                multiplier = cup_size['multiplier']
+                
+                for ing in recipe_ings:
+                    ing_id = ing['ingredient_id']
+                    qty_needed = ing['base_quantity'] * multiplier * f['quantity']
+                    
+                    if ing_id not in ingredient_needs:
+                        ingredient_needs[ing_id] = {
+                            'name': ing['ingredient_name'],
+                            'category': ing['ingredient_category'],
+                            'unit': ing['ingredient_unit'],
+                            'needed': 0,
+                            'stock': 0,
+                            'cost_price': ing['ingredient_cost'],
+                            'ingredient_id': ing_id,
+                        }
+                    
+                    ingredient_needs[ing_id]['needed'] += qty_needed
+        
+        ingredients = self.db.get_all_ingredients()
+        for ing in ingredients:
+            if ing['id'] in ingredient_needs:
+                ingredient_needs[ing['id']]['stock'] = ing['stock_quantity']
+        
+        items = sorted(ingredient_needs.values(), key=lambda x: (x['category'], x['name']))
+        
+        self.purchase_table.setRowCount(len(items))
+        total_cost = 0
+        
+        for row, item in enumerate(items):
+            self.purchase_table.setItem(row, 0, QTableWidgetItem(item['name']))
+            self.purchase_table.setItem(row, 1, QTableWidgetItem(item['category']))
+            self.purchase_table.setItem(row, 2, QTableWidgetItem(item['unit']))
+            self.purchase_table.setItem(row, 3, QTableWidgetItem(f"{item['stock']:.2f}"))
+            self.purchase_table.setItem(row, 4, QTableWidgetItem(f"{item['needed']:.2f}"))
+            
+            purchase_qty = max(0, item['needed'] - item['stock'])
+            purchase_item = QTableWidgetItem(f"{purchase_qty:.2f}")
+            if purchase_qty > 0:
+                purchase_item.setForeground(QBrush(QColor(200, 50, 50)))
+                purchase_item.setBackground(QBrush(QColor(255, 240, 240)))
+            self.purchase_table.setItem(row, 5, purchase_item)
+            
+            est_cost = purchase_qty * item['cost_price']
+            total_cost += est_cost
+            self.purchase_table.setItem(row, 6, QTableWidgetItem(f"¥{est_cost:.2f}"))
+        
+        self.purchase_summary.setText(f"预计采购总额: ¥{total_cost:.2f}")
+    
+    def _print_prep_labels(self):
+        items = []
+        for row in range(self.prep_table.rowCount()):
+            name = self.prep_table.item(row, 0).text()
+            unit = self.prep_table.item(row, 2).text()
+            qty = float(self.prep_table.item(row, 3).text())
+            items.append({'name': name, 'quantity': qty, 'unit': unit})
+        
+        if not items:
+            QMessageBox.information(self, "提示", "没有可打印的备料项")
+            return
+        
+        dialog = LabelPrintDialog(self, items)
+        dialog.exec()
+    
+    def _export_prep_list(self):
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "导出备料清单", "备料清单.csv", "CSV文件 (*.csv)"
+        )
+        if not file_path:
+            return
+        
+        try:
+            with open(file_path, 'w', encoding='utf-8-sig') as f:
+                f.write("原料名称,分类,单位,所需数量,当前库存,缺口\n")
+                for row in range(self.prep_table.rowCount()):
+                    row_data = []
+                    for col in range(6):
+                        item = self.prep_table.item(row, col)
+                        row_data.append(item.text() if item else '')
+                    f.write(','.join(row_data) + '\n')
+            
+            QMessageBox.information(self, "成功", f"备料清单已导出到:\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+    
+    def _export_purchase_list(self):
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "导出采购清单", "采购清单.csv", "CSV文件 (*.csv)"
+        )
+        if not file_path:
+            return
+        
+        try:
+            with open(file_path, 'w', encoding='utf-8-sig') as f:
+                f.write("原料名称,分类,单位,当前库存,预计用量,需采购量,预估金额\n")
+                for row in range(self.purchase_table.rowCount()):
+                    row_data = []
+                    for col in range(7):
+                        item = self.purchase_table.item(row, col)
+                        row_data.append(item.text() if item else '')
+                    f.write(','.join(row_data) + '\n')
+                f.write(f"\n总计,,{self.purchase_summary.text()}\n")
+            
+            QMessageBox.information(self, "成功", f"采购清单已导出到:\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+    
+    def _add_waste_record(self):
+        dialog = WasteRecordDialog(self)
+        if dialog.exec() == QDialog.Accepted:
+            data = dialog.get_data()
+            if data['quantity'] <= 0:
+                QMessageBox.warning(self, "提示", "请输入损耗数量")
+                return
+            
+            self.db.add_waste_record(**data)
+            
+            ingredient = self.db.get_ingredient(data['ingredient_id'])
+            if ingredient:
+                new_stock = max(0, ingredient['stock_quantity'] - data['quantity'])
+                self.db.update_ingredient(data['ingredient_id'], stock_quantity=new_stock)
+            
+            self._load_waste_records()
+            self.data_changed.emit()
+            QMessageBox.information(self, "成功", "损耗记录已保存")
+    
+    def _load_waste_records(self):
+        start_date = self.waste_start.date().toString("yyyy-MM-dd")
+        end_date = self.waste_end.date().toString("yyyy-MM-dd")
+        
+        records = self.db.get_waste_records(start_date, end_date)
+        
+        self.waste_table.setRowCount(len(records))
+        
+        for row, record in enumerate(records):
+            self.waste_table.setItem(row, 0, QTableWidgetItem(record['record_date']))
+            self.waste_table.setItem(row, 1, QTableWidgetItem(record['ingredient_name']))
+            self.waste_table.setItem(row, 2, QTableWidgetItem(f"{record['quantity']:.2f}"))
+            self.waste_table.setItem(row, 3, QTableWidgetItem(record['ingredient_unit']))
+            self.waste_table.setItem(row, 4, QTableWidgetItem(record['reason'] or ''))
+            self.waste_table.setItem(row, 5, QTableWidgetItem(record['remark'] or ''))
+        
+        self.waste_summary.setText(f"共 {len(records)} 条损耗记录")
+    
+    def _on_tab_changed(self, index):
+        if index == 1:
+            self._calculate_prep()
+        elif index == 3:
+            self._load_waste_records()
+    
+    def refresh(self):
+        self._load_data()
