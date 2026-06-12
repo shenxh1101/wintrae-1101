@@ -402,6 +402,54 @@ class DashboardWindow(QWidget):
         
         content_layout.addLayout(charts_row)
         
+        compare_row = QHBoxLayout()
+        
+        compare_group = QGroupBox("🎯 销量预测 vs 实际对比")
+        compare_layout = QVBoxLayout()
+        
+        compare_toolbar = QHBoxLayout()
+        self.compare_date = QDateEdit()
+        self.compare_date.setDate(QDate.currentDate())
+        self.compare_date.setCalendarPopup(True)
+        self.compare_date.dateChanged.connect(self._refresh_sales_compare)
+        compare_toolbar.addWidget(QLabel("对比日期:"))
+        compare_toolbar.addWidget(self.compare_date)
+        
+        self.compare_cup_filter = QComboBox()
+        self.compare_cup_filter.addItem("全部杯型", None)
+        for cup in self.db.get_cup_sizes():
+            self.compare_cup_filter.addItem(cup['name'], cup['id'])
+        self.compare_cup_filter.currentIndexChanged.connect(self._refresh_sales_compare)
+        compare_toolbar.addWidget(QLabel("杯型:"))
+        compare_toolbar.addWidget(self.compare_cup_filter)
+        
+        self.only_diff_check = QCheckBox("仅显示有差异")
+        self.only_diff_check.stateChanged.connect(self._refresh_sales_compare)
+        compare_toolbar.addWidget(self.only_diff_check)
+        
+        compare_toolbar.addStretch()
+        
+        self.compare_stats = QLabel("")
+        self.compare_stats.setStyleSheet("font-weight: bold; color: #1976D2;")
+        compare_toolbar.addWidget(self.compare_stats)
+        
+        compare_layout.addLayout(compare_toolbar)
+        
+        self.compare_table = QTableWidget()
+        self.compare_table.setColumnCount(8)
+        self.compare_table.setHorizontalHeaderLabels([
+            "饮品名称", "杯型", "预测销量", "实际销量", "差异数量", "差异百分比", "完成率", "状态"
+        ])
+        self.compare_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.compare_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.compare_table.setAlternatingRowColors(True)
+        compare_layout.addWidget(self.compare_table, 1)
+        
+        compare_group.setLayout(compare_layout)
+        compare_row.addWidget(compare_group)
+        
+        content_layout.addLayout(compare_row)
+        
         bottom_row = QHBoxLayout()
         
         stock_group = QGroupBox("库存压力")
@@ -468,6 +516,7 @@ class DashboardWindow(QWidget):
         self._refresh_stats()
         self._refresh_best_sellers()
         self._refresh_sales_trend()
+        self._refresh_sales_compare()
         self._refresh_stock_status()
         self._refresh_price_suggestions()
     
@@ -573,6 +622,174 @@ class DashboardWindow(QWidget):
                 item = self.stock_table.item(row, col)
                 if item:
                     item.setBackground(bg_color)
+    
+    def _refresh_sales_compare(self):
+        compare_date = self.compare_date.date().toString("yyyy-MM-dd")
+        cup_filter_id = self.compare_cup_filter.currentData()
+        only_diff = self.only_diff_check.isChecked()
+        
+        cup_sizes = self.db.get_cup_sizes()
+        cup_map = {c['id']: c['name'] for c in cup_sizes}
+        
+        forecasts = self.db.get_sales_forecast(compare_date)
+        actual_sales = self.db.get_sales_data(compare_date, compare_date)
+        
+        data_map = {}
+        recipe_names = {}
+        cup_names_map = {}
+        
+        for f in forecasts:
+            if cup_filter_id is not None and f['cup_size_id'] != cup_filter_id:
+                continue
+            key = (f['recipe_id'], f['cup_size_id'])
+            if key not in data_map:
+                data_map[key] = {'forecast': 0, 'actual': 0}
+            data_map[key]['forecast'] += f['quantity']
+            recipe_names[f['recipe_id']] = f['recipe_name']
+            cup_names_map[f['cup_size_id']] = f['cup_size_name']
+        
+        for s in actual_sales:
+            if cup_filter_id is not None and s['cup_size_id'] != cup_filter_id:
+                continue
+            key = (s['recipe_id'], s['cup_size_id'])
+            if key not in data_map:
+                data_map[key] = {'forecast': 0, 'actual': 0}
+            data_map[key]['actual'] += s['quantity']
+            recipe_names[s['recipe_id']] = s['recipe_name']
+            cup_names_map[s['cup_size_id']] = s['cup_size_name']
+        
+        rows = []
+        total_forecast = 0
+        total_actual = 0
+        
+        for key, val in data_map.items():
+            rid, cid = key
+            forecast = val['forecast']
+            actual = val['actual']
+            diff = actual - forecast
+            
+            if only_diff and diff == 0:
+                continue
+            
+            rows.append({
+                'recipe_id': rid,
+                'cup_id': cid,
+                'recipe_name': recipe_names.get(rid, f'配方#{rid}'),
+                'cup_name': cup_names_map.get(cid, cup_map.get(cid, f'杯型#{cid}')),
+                'forecast': forecast,
+                'actual': actual,
+                'diff': diff,
+            })
+            total_forecast += forecast
+            total_actual += actual
+        
+        rows.sort(key=lambda x: abs(x['diff']), reverse=True)
+        
+        self.compare_table.setRowCount(len(rows))
+        
+        for row, item in enumerate(rows):
+            self.compare_table.setItem(row, 0, QTableWidgetItem(item['recipe_name']))
+            self.compare_table.setItem(row, 1, QTableWidgetItem(item['cup_name']))
+            
+            forecast_item = QTableWidgetItem(f"{item['forecast']} 杯")
+            forecast_item.setTextAlignment(Qt.AlignCenter)
+            self.compare_table.setItem(row, 2, forecast_item)
+            
+            actual_item = QTableWidgetItem(f"{item['actual']} 杯")
+            actual_item.setTextAlignment(Qt.AlignCenter)
+            self.compare_table.setItem(row, 3, actual_item)
+            
+            diff = item['diff']
+            if diff > 0:
+                diff_text = f"+{diff}"
+                diff_color = QColor(50, 150, 50)
+                diff_bg = QColor(240, 250, 240)
+            elif diff < 0:
+                diff_text = f"{diff}"
+                diff_color = QColor(200, 50, 50)
+                diff_bg = QColor(255, 240, 240)
+            else:
+                diff_text = "0"
+                diff_color = QColor(100, 100, 100)
+                diff_bg = QColor(245, 245, 245)
+            
+            diff_item = QTableWidgetItem(diff_text)
+            diff_item.setForeground(diff_color)
+            diff_item.setTextAlignment(Qt.AlignCenter)
+            diff_item.setBackground(diff_bg)
+            self.compare_table.setItem(row, 4, diff_item)
+            
+            if item['forecast'] > 0:
+                diff_pct = (diff / item['forecast']) * 100
+                pct_text = f"{'+' if diff_pct > 0 else ''}{diff_pct:.1f}%"
+            elif item['actual'] > 0:
+                pct_text = "+∞%"
+                diff_color = QColor(50, 150, 50)
+            else:
+                pct_text = "0%"
+            
+            pct_item = QTableWidgetItem(pct_text)
+            pct_item.setForeground(diff_color)
+            pct_item.setTextAlignment(Qt.AlignCenter)
+            pct_item.setBackground(diff_bg)
+            self.compare_table.setItem(row, 5, pct_item)
+            
+            if item['forecast'] > 0:
+                rate = (item['actual'] / item['forecast']) * 100
+                rate_text = f"{rate:.1f}%"
+            elif item['actual'] > 0:
+                rate_text = "超卖"
+            else:
+                rate_text = "-"
+            
+            rate_item = QTableWidgetItem(rate_text)
+            rate_item.setTextAlignment(Qt.AlignCenter)
+            self.compare_table.setItem(row, 6, rate_item)
+            
+            if diff > 0:
+                status = "🎉 超预期" if diff >= item['forecast'] * 0.2 else "✅ 超卖"
+                status_color = QColor(50, 150, 50)
+            elif diff < 0:
+                miss_rate = abs(diff) / max(item['forecast'], 1)
+                if miss_rate >= 0.5:
+                    status = "⚠️ 严重未达标"
+                elif miss_rate >= 0.2:
+                    status = "📉 未达标"
+                else:
+                    status = "📊 接近目标"
+                status_color = QColor(200, 50, 50)
+            else:
+                if item['forecast'] == 0 and item['actual'] == 0:
+                    status = "—"
+                    status_color = QColor(150, 150, 150)
+                else:
+                    status = "✅ 精准达成"
+                    status_color = QColor(50, 150, 50)
+            
+            status_item = QTableWidgetItem(status)
+            status_item.setForeground(status_color)
+            status_item.setTextAlignment(Qt.AlignCenter)
+            font = status_item.font()
+            font.setBold(True)
+            status_item.setFont(font)
+            self.compare_table.setItem(row, 7, status_item)
+            
+            for col in range(8):
+                cell = self.compare_table.item(row, col)
+                if cell and col not in [4, 5]:
+                    cell.setBackground(diff_bg)
+        
+        total_diff = total_actual - total_forecast
+        if total_forecast > 0:
+            total_pct = (total_diff / total_forecast) * 100
+            pct_info = f" (完成率 {total_actual/total_forecast*100:.1f}%)"
+        else:
+            pct_info = ""
+        
+        self.compare_stats.setText(
+            f"总计: 预测 {total_forecast} 杯 | 实际 {total_actual} 杯 | "
+            f"差 {'+' if total_diff > 0 else ''}{total_diff} 杯{pct_info}"
+        )
     
     def _refresh_price_suggestions(self):
         recipes = self.db.get_all_recipes()

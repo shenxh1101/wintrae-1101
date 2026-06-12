@@ -14,7 +14,7 @@ class IngredientDialog(QDialog):
         super().__init__(parent)
         self.ingredient = ingredient
         self.setWindowTitle("编辑原料" if ingredient else "添加原料")
-        self.setMinimumWidth(400)
+        self.setMinimumWidth(450)
         self._init_ui()
         if ingredient:
             self._load_data()
@@ -38,14 +38,68 @@ class IngredientDialog(QDialog):
         layout.addRow("计量单位:", self.unit_edit)
         
         self.spec_edit = QLineEdit()
-        self.spec_edit.setPlaceholderText("如: 1kg/包, 1L/盒")
-        layout.addRow("规格:", self.spec_edit)
+        self.spec_edit.setPlaceholderText("如: 250g/包, 1L/盒")
+        layout.addRow("规格名称:", self.spec_edit)
+        
+        spec_hint = QLabel("(填规格进价后自动折算)")
+        spec_hint.setStyleSheet("color: #999; font-size: 11px;")
+        spec_layout = QHBoxLayout()
+        spec_layout.addWidget(spec_hint)
+        spec_layout.addStretch()
+        layout.addRow("单位成本:", spec_layout)
         
         self.cost_price_spin = QDoubleSpinBox()
         self.cost_price_spin.setRange(0, 10000)
-        self.cost_price_spin.setDecimals(2)
+        self.cost_price_spin.setDecimals(4)
         self.cost_price_spin.setSuffix(" 元")
-        layout.addRow("进货单价:", self.cost_price_spin)
+        layout.addRow("", self.cost_price_spin)
+        
+        spec_row = QHBoxLayout()
+        self.spec_amount_spin = QDoubleSpinBox()
+        self.spec_amount_spin.setRange(0, 1000000)
+        self.spec_amount_spin.setDecimals(2)
+        self.spec_amount_spin.setSuffix("")
+        self.spec_amount_spin.valueChanged.connect(self._recalc_cost)
+        spec_row.addWidget(self.spec_amount_spin, 1)
+        
+        unit_label = QLabel("")
+        self._unit_disp = unit_label
+        spec_row.addWidget(unit_label)
+        
+        spec_group = QGroupBox("规格折算 (优先使用)")
+        spec_group.setStyleSheet("QGroupBox { font-weight: normal; color: #1976D2; }")
+        spec_layout = QFormLayout()
+        
+        spec_amount_row = QHBoxLayout()
+        spec_amount_row.addWidget(QLabel("规格数量:"))
+        self.spec_amount_spin2 = QDoubleSpinBox()
+        self.spec_amount_spin2.setRange(0, 1000000)
+        self.spec_amount_spin2.setDecimals(2)
+        self.spec_amount_spin2.valueChanged.connect(self._recalc_cost)
+        spec_amount_row.addWidget(self.spec_amount_spin2, 1)
+        spec_amount_row.addWidget(QLabel(""))
+        self._spec_unit_label = QLabel("")
+        spec_amount_row.addWidget(self._spec_unit_label)
+        spec_layout.addRow(spec_amount_row)
+        
+        spec_cost_row = QHBoxLayout()
+        spec_cost_row.addWidget(QLabel("规格进价:"))
+        self.spec_cost_spin = QDoubleSpinBox()
+        self.spec_cost_spin.setRange(0, 100000)
+        self.spec_cost_spin.setDecimals(2)
+        self.spec_cost_spin.setSuffix(" 元")
+        self.spec_cost_spin.valueChanged.connect(self._recalc_cost)
+        spec_cost_row.addWidget(self.spec_cost_spin, 1)
+        spec_layout.addRow(spec_cost_row)
+        
+        self.auto_calc_label = QLabel("")
+        self.auto_calc_label.setStyleSheet("color: #4CAF50; font-weight: bold;")
+        spec_layout.addRow(self.auto_calc_label)
+        
+        spec_group.setLayout(spec_layout)
+        layout.addRow(spec_group)
+        
+        self.unit_edit.textChanged.connect(self._update_unit_labels)
         
         self.stock_spin = QDoubleSpinBox()
         self.stock_spin.setRange(0, 100000)
@@ -78,12 +132,36 @@ class IngredientDialog(QDialog):
         
         self.ok_btn.clicked.connect(self.accept)
         self.cancel_btn.clicked.connect(self.reject)
+        
+        self._update_unit_labels()
+    
+    def _update_unit_labels(self):
+        unit = self.unit_edit.text().strip()
+        self._spec_unit_label.setText(unit)
+        self._unit_disp.setText(unit)
+    
+    def _recalc_cost(self):
+        spec_amount = self.spec_amount_spin2.value()
+        spec_cost = self.spec_cost_spin.value()
+        
+        if spec_amount > 0 and spec_cost > 0:
+            unit_cost = spec_cost / spec_amount
+            self.cost_price_spin.setValue(round(unit_cost, 4))
+            self.auto_calc_label.setText(f"自动折算: ¥{spec_cost:.2f} ÷ {spec_amount:.2f} = ¥{unit_cost:.4f}/单位")
+            self.cost_price_spin.setReadOnly(True)
+        else:
+            self.cost_price_spin.setReadOnly(False)
+            self.auto_calc_label.setText("")
     
     def _load_data(self):
         self.name_edit.setText(self.ingredient['name'])
         self.category_combo.setCurrentText(self.ingredient['category'])
         self.unit_edit.setText(self.ingredient['unit'])
+        self._update_unit_labels()
         self.spec_edit.setText(self.ingredient['spec'] or '')
+        self.spec_amount_spin2.setValue(self.ingredient.get('spec_amount', 0))
+        self.spec_cost_spin.setValue(self.ingredient.get('spec_cost', 0))
+        self._recalc_cost()
         self.cost_price_spin.setValue(self.ingredient['cost_price'])
         self.stock_spin.setValue(self.ingredient['stock_quantity'])
         self.min_stock_spin.setValue(self.ingredient['min_stock'])
@@ -96,6 +174,8 @@ class IngredientDialog(QDialog):
             'category': self.category_combo.currentText().strip(),
             'unit': self.unit_edit.text().strip(),
             'spec': self.spec_edit.text().strip(),
+            'spec_amount': self.spec_amount_spin2.value(),
+            'spec_cost': self.spec_cost_spin.value(),
             'cost_price': self.cost_price_spin.value(),
             'stock_quantity': self.stock_spin.value(),
             'min_stock': self.min_stock_spin.value(),
@@ -154,15 +234,17 @@ class IngredientWindow(QWidget):
         right_layout.addLayout(toolbar)
         
         self.table = QTableWidget()
-        self.table.setColumnCount(9)
+        self.table.setColumnCount(12)
         self.table.setHorizontalHeaderLabels([
-            "ID", "名称", "分类", "规格", "单位", "进价", "库存", "最低库存", "供应商"
+            "ID", "名称", "分类", "规格名称", "规格数量", "规格进价",
+            "单位成本", "单位", "库存", "最低库存", "供应商", "备注"
         ])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.setColumnHidden(0, True)
+        self.table.setColumnHidden(11, True)
         self.table.doubleClicked.connect(self._edit_ingredient)
         right_layout.addWidget(self.table, 1)
         
@@ -207,14 +289,31 @@ class IngredientWindow(QWidget):
             self.table.setItem(row, 1, QTableWidgetItem(ing['name']))
             self.table.setItem(row, 2, QTableWidgetItem(ing['category']))
             self.table.setItem(row, 3, QTableWidgetItem(ing['spec'] or ''))
-            self.table.setItem(row, 4, QTableWidgetItem(ing['unit']))
-            self.table.setItem(row, 5, QTableWidgetItem(f"¥{ing['cost_price']:.2f}"))
-            self.table.setItem(row, 6, QTableWidgetItem(f"{ing['stock_quantity']:.2f}"))
-            self.table.setItem(row, 7, QTableWidgetItem(f"{ing['min_stock']:.2f}"))
-            self.table.setItem(row, 8, QTableWidgetItem(ing['supplier'] or ''))
+            
+            spec_amount = ing.get('spec_amount', 0)
+            spec_cost = ing.get('spec_cost', 0)
+            if spec_amount > 0:
+                self.table.setItem(row, 4, QTableWidgetItem(f"{spec_amount:.2f} {ing['unit']}"))
+            else:
+                self.table.setItem(row, 4, QTableWidgetItem('-'))
+            
+            if spec_cost > 0:
+                self.table.setItem(row, 5, QTableWidgetItem(f"¥{spec_cost:.2f}"))
+            else:
+                self.table.setItem(row, 5, QTableWidgetItem('-'))
+            
+            cost_item = QTableWidgetItem(f"¥{ing['cost_price']:.4f}/{ing['unit']}")
+            cost_item.setToolTip(f"单{ing['unit']}成本价，用于配方成本计算")
+            self.table.setItem(row, 6, cost_item)
+            
+            self.table.setItem(row, 7, QTableWidgetItem(ing['unit']))
+            self.table.setItem(row, 8, QTableWidgetItem(f"{ing['stock_quantity']:.2f}"))
+            self.table.setItem(row, 9, QTableWidgetItem(f"{ing['min_stock']:.2f}"))
+            self.table.setItem(row, 10, QTableWidgetItem(ing['supplier'] or ''))
+            self.table.setItem(row, 11, QTableWidgetItem(ing.get('remark', '') or ''))
             
             if ing['stock_quantity'] <= ing['min_stock'] and ing['min_stock'] > 0:
-                for col in range(9):
+                for col in range(12):
                     item = self.table.item(row, col)
                     if item:
                         item.setBackground(QBrush(QColor(255, 200, 200)))

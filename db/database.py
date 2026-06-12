@@ -29,6 +29,8 @@ class Database:
                 category TEXT NOT NULL,
                 unit TEXT NOT NULL,
                 spec TEXT,
+                spec_amount REAL NOT NULL DEFAULT 0,
+                spec_cost REAL NOT NULL DEFAULT 0,
                 cost_price REAL NOT NULL DEFAULT 0,
                 stock_quantity REAL NOT NULL DEFAULT 0,
                 min_stock REAL NOT NULL DEFAULT 0,
@@ -190,19 +192,39 @@ class Database:
         self.conn.commit()
     
     def add_ingredient(self, name: str, category: str, unit: str, spec: str = '',
+                       spec_amount: float = 0, spec_cost: float = 0,
                        cost_price: float = 0, stock_quantity: float = 0,
                        min_stock: float = 0, supplier: str = '', remark: str = '') -> int:
+        if spec_amount > 0 and spec_cost >= 0:
+            cost_price = round(spec_cost / spec_amount, 6)
+        
         cursor = self.conn.cursor()
         cursor.execute('''
-            INSERT INTO ingredients (name, category, unit, spec, cost_price, stock_quantity, min_stock, supplier, remark)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (name, category, unit, spec, cost_price, stock_quantity, min_stock, supplier, remark))
+            INSERT INTO ingredients (name, category, unit, spec, spec_amount, spec_cost,
+                                     cost_price, stock_quantity, min_stock, supplier, remark)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (name, category, unit, spec, spec_amount, spec_cost,
+              cost_price, stock_quantity, min_stock, supplier, remark))
         self.conn.commit()
         return cursor.lastrowid
     
     def update_ingredient(self, ingredient_id: int, **kwargs):
         if not kwargs:
             return
+        
+        spec_amount = kwargs.get('spec_amount')
+        spec_cost = kwargs.get('spec_cost')
+        
+        if spec_amount is not None and spec_cost is not None and spec_amount > 0 and spec_cost >= 0:
+            kwargs['cost_price'] = round(spec_cost / spec_amount, 6)
+        elif spec_amount is not None or spec_cost is not None:
+            ing = self.get_ingredient(ingredient_id)
+            if ing:
+                cur_spec_amount = spec_amount if spec_amount is not None else ing.get('spec_amount', 0)
+                cur_spec_cost = spec_cost if spec_cost is not None else ing.get('spec_cost', 0)
+                if cur_spec_amount > 0 and cur_spec_cost >= 0:
+                    kwargs['cost_price'] = round(cur_spec_cost / cur_spec_amount, 6)
+        
         fields = ', '.join(f"{k} = ?" for k in kwargs.keys())
         values = list(kwargs.values()) + [ingredient_id]
         cursor = self.conn.cursor()

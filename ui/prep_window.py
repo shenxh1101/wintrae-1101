@@ -80,11 +80,13 @@ class WasteRecordDialog(QDialog):
 
 
 class LabelPrintDialog(QDialog):
-    def __init__(self, parent=None, prep_items=None):
+    def __init__(self, parent=None, prep_items=None, context="prep"):
         super().__init__(parent)
         self.prep_items = prep_items or []
+        self.context = context
+        self.db = Database()
         self.setWindowTitle("标签打印")
-        self.setMinimumSize(600, 500)
+        self.setMinimumSize(700, 550)
         self._init_ui()
         self._generate_labels()
     
@@ -106,6 +108,14 @@ class LabelPrintDialog(QDialog):
         settings_layout.addWidget(QLabel("列数:"))
         settings_layout.addWidget(self.columns_spin)
         
+        self.cup_size_filter = QComboBox()
+        self.cup_size_filter.addItem("全部杯型", None)
+        for cup in self.db.get_cup_sizes():
+            self.cup_size_filter.addItem(cup['name'], cup['id'])
+        self.cup_size_filter.currentIndexChanged.connect(self._generate_labels)
+        settings_layout.addWidget(QLabel("杯型筛选:"))
+        settings_layout.addWidget(self.cup_size_filter)
+        
         settings_layout.addStretch()
         
         self.print_btn = QPushButton("打印...")
@@ -113,6 +123,10 @@ class LabelPrintDialog(QDialog):
         settings_layout.addWidget(self.print_btn)
         
         layout.addLayout(settings_layout)
+        
+        self.stats_label = QLabel("")
+        self.stats_label.setStyleSheet("color: #666; font-size: 12px; padding: 4px;")
+        layout.addWidget(self.stats_label)
         
         self.preview_text = QTextEdit()
         self.preview_text.setReadOnly(True)
@@ -127,71 +141,178 @@ class LabelPrintDialog(QDialog):
         
         self.setLayout(layout)
     
+    def _get_prep_data(self):
+        if self.prep_items:
+            return self.prep_items
+        
+        items = []
+        for row in range(self.parent().prep_table.rowCount()):
+            name_item = self.parent().prep_table.item(row, 0)
+            unit_item = self.parent().prep_table.item(row, 2)
+            qty_item = self.parent().prep_table.item(row, 3)
+            if name_item and qty_item:
+                try:
+                    qty = float(qty_item.text())
+                except:
+                    qty = 0
+                items.append({
+                    'name': name_item.text(),
+                    'quantity': qty,
+                    'unit': unit_item.text() if unit_item else '',
+                })
+        return items
+    
+    def _get_beverage_data(self):
+        recipes = self.db.get_all_recipes(active_only=True)
+        cup_sizes = self.db.get_cup_sizes()
+        cup_filter_id = self.cup_size_filter.currentData()
+        
+        items = []
+        for recipe in recipes:
+            base_price = recipe['base_price']
+            
+            for cup in cup_sizes:
+                if cup_filter_id is not None and cup['id'] != cup_filter_id:
+                    continue
+                
+                price = round(base_price * cup['multiplier'], 2)
+                
+                if price <= 0:
+                    continue
+                if not cup['name']:
+                    continue
+                
+                items.append({
+                    'name': recipe['name'],
+                    'cup_size': cup['name'],
+                    'price': price,
+                    'volume': cup['volume_ml'],
+                })
+        return items
+    
+    def _get_ingredient_data(self):
+        ingredients = self.db.get_all_ingredients()
+        
+        items = []
+        for ing in ingredients:
+            spec = ing.get('spec', '') or ''
+            spec_cost = ing.get('spec_cost', 0) or 0
+            cost_price = ing.get('cost_price', 0) or 0
+            stock = ing.get('stock_quantity', 0)
+            unit = ing.get('unit', '')
+            
+            has_valid_spec = bool(spec) or (ing.get('spec_amount', 0) > 0)
+            has_valid_cost = spec_cost > 0 or cost_price > 0
+            
+            if not has_valid_spec:
+                continue
+            if not has_valid_cost:
+                continue
+            
+            display_spec = spec
+            if not display_spec and ing.get('spec_amount', 0) > 0:
+                display_spec = f"{ing['spec_amount']:.2f}{unit}/包装"
+            
+            display_cost = f"¥{spec_cost:.2f}/包装" if spec_cost > 0 else f"¥{cost_price:.4f}/{unit}"
+            
+            items.append({
+                'name': ing['name'],
+                'spec': display_spec,
+                'cost': display_cost,
+                'stock': stock,
+                'unit': unit,
+            })
+        return items
+    
     def _generate_labels(self):
         label_type = self.label_type_combo.currentText()
         columns = self.columns_spin.value()
         
+        if label_type == "备料标签":
+            items = self._get_prep_data()
+            data_type = "备料标签"
+        elif label_type == "饮品标签":
+            items = self._get_beverage_data()
+            data_type = "饮品标签"
+        else:
+            items = self._get_ingredient_data()
+            data_type = "原料标签"
+        
+        self.stats_label.setText(f"当前显示: {data_type}，共 {len(items)} 个标签 (已自动过滤空杯型/0元/空规格等无效数据)")
+        
         html = "<html><body style='font-family: Arial, sans-serif; font-size: 12px;'>"
         html += "<table width='100%' cellpadding='10' cellspacing='5'>"
         
-        items = self.prep_items if self.prep_items else []
-        
-        for i in range(0, len(items), columns):
-            html += "<tr>"
-            for j in range(columns):
-                if i + j < len(items):
-                    item = items[i + j]
-                    if label_type == "备料标签":
-                        html += f"""
-                        <td style="border: 1px solid #333; border-radius: 5px; width: {100/columns}%;">
-                            <div style="font-weight: bold; font-size: 14px; text-align: center; margin-bottom: 5px;">
-                                {item['name']}
-                            </div>
-                            <div style="font-size: 11px; color: #666;">
-                                备料量: {item.get('quantity', 0):.2f} {item.get('unit', '')}
-                            </div>
-                            <div style="font-size: 11px; color: #666;">
-                                日期: {date.today().isoformat()}
-                            </div>
-                            <div style="border-top: 1px dashed #999; margin-top: 5px; padding-top: 5px; font-size: 10px; color: #999; text-align: center;">
-                                咖啡馆出品
-                            </div>
-                        </td>
-                        """
-                    elif label_type == "饮品标签":
-                        html += f"""
-                        <td style="border: 1px solid #333; border-radius: 5px; width: {100/columns}%;">
-                            <div style="font-weight: bold; font-size: 16px; text-align: center;">
-                                {item['name']}
-                            </div>
-                            <div style="font-size: 12px; text-align: center; color: #c62828; margin-top: 3px;">
-                                ¥{item.get('price', 0):.2f}
-                            </div>
-                            <div style="font-size: 10px; color: #666; text-align: center; margin-top: 5px;">
-                                {item.get('cup_size', '')}
-                            </div>
-                        </td>
-                        """
+        if not items:
+            html += f"<tr><td style='text-align:center;padding:40px;color:#999;'>暂无有效数据的{data_type}可打印</td></tr>"
+        else:
+            for i in range(0, len(items), columns):
+                html += "<tr>"
+                for j in range(columns):
+                    if i + j < len(items):
+                        item = items[i + j]
+                        if label_type == "备料标签":
+                            qty = item.get('quantity', 0)
+                            qty_display = f"{qty:.2f}".rstrip('0').rstrip('.') if qty > 0 else "0"
+                            html += f"""
+                            <td style="border: 1px solid #333; border-radius: 5px; width: {100/columns}%; vertical-align: top;">
+                                <div style="font-weight: bold; font-size: 15px; text-align: center; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 2px solid #5D4037;">
+                                    {item['name']}
+                                </div>
+                                <div style="font-size: 12px; color: #333; margin: 3px 0;">
+                                    <span style="color: #666;">备料量:</span> <b>{qty_display} {item.get('unit', '')}</b>
+                                </div>
+                                <div style="font-size: 11px; color: #666; margin: 3px 0;">
+                                    日期: {date.today().isoformat()}
+                                </div>
+                                <div style="border-top: 1px dashed #999; margin-top: 8px; padding-top: 6px; font-size: 10px; color: #999; text-align: center;">
+                                    咖啡馆出品 · 请按标准备料
+                                </div>
+                            </td>
+                            """
+                        elif label_type == "饮品标签":
+                            price = item.get('price', 0)
+                            cup_size = item.get('cup_size', '')
+                            volume = item.get('volume', 0)
+                            html += f"""
+                            <td style="border: 2px solid #1976D2; border-radius: 8px; width: {100/columns}%; vertical-align: top; background: #FAFAFA;">
+                                <div style="font-weight: bold; font-size: 18px; text-align: center; padding: 8px 4px; background: #1976D2; color: white; border-radius: 6px 6px 0 0; margin: -1px -1px 6px -1px;">
+                                    {item['name']}
+                                </div>
+                                <div style="font-size: 11px; color: #666; text-align: center; margin: 2px 0;">
+                                    {cup_size} {f'({volume}ml)' if volume else ''}
+                                </div>
+                                <div style="font-size: 22px; text-align: center; color: #c62828; font-weight: bold; margin: 6px 0;">
+                                    ¥{price:.2f}
+                                </div>
+                                <div style="font-size: 10px; color: #999; text-align: center; padding-top: 4px; border-top: 1px dashed #ccc;">
+                                    建议冷藏 · 尽快饮用
+                                </div>
+                            </td>
+                            """
+                        else:
+                            html += f"""
+                            <td style="border: 1px solid #333; border-radius: 5px; width: {100/columns}%; vertical-align: top;">
+                                <div style="font-weight: bold; font-size: 14px; text-align: center; margin-bottom: 6px; padding-bottom: 4px; border-bottom: 1px solid #ccc;">
+                                    {item['name']}
+                                </div>
+                                <div style="font-size: 11px; color: #333; margin: 2px 0;">
+                                    <span style="color: #666;">规格:</span> {item.get('spec', '-')}
+                                </div>
+                                <div style="font-size: 11px; color: #333; margin: 2px 0;">
+                                    <span style="color: #666;">单价:</span> <b style="color: #c62828;">{item.get('cost', '-')}</b>
+                                </div>
+                                <div style="font-size: 11px; color: #333; margin: 2px 0;">
+                                    <span style="color: #666;">库存:</span> {item.get('stock', 0):.2f} {item.get('unit', '')}
+                                </div>
+                                <div style="font-size: 9px; color: #999; text-align: center; padding-top: 4px; border-top: 1px dashed #ccc; margin-top: 4px;">
+                                    进货日期: {date.today().isoformat()}
+                                </div>
+                            </td>
+                            """
                     else:
-                        html += f"""
-                        <td style="border: 1px solid #333; border-radius: 5px; width: {100/columns}%;">
-                            <div style="font-weight: bold; font-size: 14px; text-align: center;">
-                                {item['name']}
-                            </div>
-                            <div style="font-size: 11px; color: #666;">
-                                规格: {item.get('spec', '-')}
-                            </div>
-                            <div style="font-size: 11px; color: #666;">
-                                单价: ¥{item.get('cost', 0):.2f}
-                            </div>
-                            <div style="font-size: 11px; color: #666;">
-                                库存: {item.get('stock', 0):.2f} {item.get('unit', '')}
-                            </div>
-                        </td>
-                        """
-                else:
-                    html += "<td></td>"
-            html += "</tr>"
+                        html += "<td style='width: {100/columns}%;'></td>"
+                html += "</tr>"
         
         html += "</table></body></html>"
         self.preview_text.setHtml(html)

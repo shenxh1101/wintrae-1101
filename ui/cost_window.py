@@ -511,6 +511,20 @@ class CostWindow(QWidget):
                 recipes.append(recipe)
         return recipes
     
+    def _get_displayed_recipes(self):
+        recipe_ids = set()
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item:
+                recipe_ids.add(int(item.text()))
+        
+        recipes = []
+        for rid in recipe_ids:
+            recipe = self.db.get_recipe(rid)
+            if recipe:
+                recipes.append(recipe)
+        return recipes
+    
     def _show_replace_preview(self):
         selected_recipes = self._get_selected_recipes()
         if not selected_recipes:
@@ -526,15 +540,36 @@ class CostWindow(QWidget):
     def _batch_price_adjust(self):
         selected_recipes = self._get_selected_recipes()
         if not selected_recipes:
-            reply = QMessageBox.question(self, "提示", "未选择饮品，是否对所有显示的饮品进行调价？",
-                                         QMessageBox.Yes | QMessageBox.No)
-            if reply != QMessageBox.Yes:
+            displayed_recipes = self._get_displayed_recipes()
+            if not displayed_recipes:
+                QMessageBox.warning(self, "提示", "当前没有可调价的饮品（请先取消筛选或添加配方）")
                 return
             
-            recipes = self.db.get_all_recipes(active_only=False)
-            group_id = self.group_combo.currentData()
-            if group_id is not None:
-                recipes = [r for r in recipes if r['group_id'] == group_id]
+            group_filter = self.group_combo.currentText()
+            cup_filter = self.cup_combo.currentText()
+            low_filter = "低毛利" if self.only_low_margin.isChecked() else "全部"
+            search_filter = self.search_edit.text().strip()
+            filter_desc = []
+            if group_filter != "全部分组":
+                filter_desc.append(f"分组:{group_filter}")
+            if cup_filter:
+                filter_desc.append(f"杯型:{cup_filter}")
+            if low_filter != "全部":
+                filter_desc.append(f"仅显示:{low_filter}")
+            if search_filter:
+                filter_desc.append(f"搜索:\"{search_filter}\"")
+            filter_info = "、".join(filter_desc) if filter_desc else "无筛选条件"
+            
+            reply = QMessageBox.question(self, "确认调价范围",
+                f"您当前未选中任何行，将对【表格中当前显示的 {len(displayed_recipes)} 个饮品】进行调价。\n\n"
+                f"当前筛选条件: {filter_info}\n\n"
+                f"确认只调价这 {len(displayed_recipes)} 个饮品吗？\n"
+                f"(注意：被筛选条件隐藏的饮品不会被改动)",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes)
+            if reply != QMessageBox.Yes:
+                return
+            recipes = displayed_recipes
         else:
             recipes = selected_recipes
         
